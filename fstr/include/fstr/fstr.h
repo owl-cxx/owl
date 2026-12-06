@@ -27,7 +27,7 @@ namespace fstr {
     // the entire value of the type is the promise the consteval
     // constructor makes, and everything else is reading that buffer.
     template <std::size_t N>
-    struct fstr {
+    struct fstr final {
         // The literal text, trailing NUL included. Left public -- fstr is
         // an aggregate and the NUL terminator means it degrades gracefully
         // wherever a C string is expected.
@@ -102,7 +102,7 @@ namespace fstr {
 // and it means the full set of standard string specifications -- "{:>8}"
 // and friends -- works unchanged.
 template <std::size_t N>
-struct std::formatter<fstr::fstr<N>> : std::formatter<std::string_view> {
+struct std::formatter<fstr::fstr<N>> final : std::formatter<std::string_view> {
     auto format(const fstr::fstr<N>& s, auto& ctx) const {
         return std::formatter<std::string_view>::format(s.view(), ctx);
     }
@@ -113,7 +113,7 @@ struct std::formatter<fstr::fstr<N>> : std::formatter<std::string_view> {
 // string_view of the same content are interchangeable as keys of
 // hash-based containers.
 template <std::size_t N>
-struct std::hash<fstr::fstr<N>> {
+struct std::hash<fstr::fstr<N>> final {
     [[nodiscard]] std::size_t operator()(const fstr::fstr<N>& s) const noexcept {
         return std::hash<std::string_view>{}(s.view());
     }
