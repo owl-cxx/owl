@@ -44,7 +44,7 @@ if (NOT TARGET owl::owl)
             INTERFACE_COMPILE_FEATURES cxx_std_23
             INTERFACE_COMPILE_DEFINITIONS H2O_USE_LIBUV=0
             INTERFACE_LINK_LIBRARIES "owl::coro;owl::fstr;PkgConfig::H2O;PkgConfig::WSLAY;nlohmann_json::nlohmann_json;OpenSSL::SSL;OpenSSL::Crypto;ZLIB::ZLIB")
-    endif ()
+endif ()
 
 if (@OWL_ENABLE_PROMETHEUS@)
     # Installed owl::owl carries the same optional dependency the build-tree
@@ -76,6 +76,14 @@ if (@OWL_ENABLE_SQLITE@ OR @OWL_ENABLE_POSTGRESQL@)
     endif ()
 
     if (@OWL_ENABLE_SQLITE@)
+        # The same hints sql/CMakeLists.txt gives: brew's sqlite and libpq
+        # are keg-only, so nothing finds them unaided.
+        if (APPLE AND NOT SQLite3_ROOT)
+            execute_process(COMMAND brew --prefix sqlite
+                    OUTPUT_VARIABLE SQLite3_ROOT
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET)
+        endif ()
         find_dependency(SQLite3)
         if (NOT TARGET owl::sql_sqlite)
             add_library(owl::sql_sqlite INTERFACE IMPORTED)
@@ -83,20 +91,25 @@ if (@OWL_ENABLE_SQLITE@ OR @OWL_ENABLE_POSTGRESQL@)
                     INTERFACE_INCLUDE_DIRECTORIES "${owl_INCLUDE_DIR}"
                     INTERFACE_COMPILE_FEATURES cxx_std_23
                     INTERFACE_COMPILE_DEFINITIONS OWL_ENABLE_SQLITE
-                    INTERFACE_LINK_LIBRARIES "owl::sql_core;SQLite::SQLite3")
+                    INTERFACE_LINK_LIBRARIES "owl::sql_core;SQLite3::SQLite3")
         endif ()
     endif ()
 
     if (@OWL_ENABLE_POSTGRESQL@)
-        find_package(PkgConfig REQUIRED)
-        pkg_check_modules(PQ REQUIRED IMPORTED_TARGET libpq)
+        if (APPLE AND NOT PostgreSQL_ROOT)
+            execute_process(COMMAND brew --prefix libpq
+                    OUTPUT_VARIABLE PostgreSQL_ROOT
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET)
+        endif ()
+        find_dependency(PostgreSQL)
         if (NOT TARGET owl::sql_psql)
             add_library(owl::sql_psql INTERFACE IMPORTED)
             set_target_properties(owl::sql_psql PROPERTIES
                     INTERFACE_INCLUDE_DIRECTORIES "${owl_INCLUDE_DIR}"
                     INTERFACE_COMPILE_FEATURES cxx_std_23
                     INTERFACE_COMPILE_DEFINITIONS OWL_ENABLE_POSTGRESQL
-                    INTERFACE_LINK_LIBRARIES "owl::sql_core;PkgConfig::PQ")
+                    INTERFACE_LINK_LIBRARIES "owl::sql_core;PostgreSQL::PostgreSQL")
         endif ()
     endif ()
 
@@ -109,4 +122,21 @@ if (@OWL_ENABLE_SQLITE@ OR @OWL_ENABLE_POSTGRESQL@)
     endif ()
     set_property(TARGET owl::owl APPEND PROPERTY
             INTERFACE_LINK_LIBRARIES owl::sql)
+endif ()
+
+if (@OWL_ENABLE_REDIS@)
+    # The same shape as the build tree's redis/CMakeLists.txt: hiredis from
+    # pkg-config, OWL_ENABLE_REDIS riding on the target, and owl::owl
+    # linking it so Config::redis and the per-worker client are compiled in.
+    pkg_check_modules(HIREDIS REQUIRED IMPORTED_TARGET hiredis)
+    if (NOT TARGET owl::redis)
+        add_library(owl::redis INTERFACE IMPORTED)
+        set_target_properties(owl::redis PROPERTIES
+                INTERFACE_INCLUDE_DIRECTORIES "${owl_INCLUDE_DIR}"
+                INTERFACE_COMPILE_FEATURES cxx_std_23
+                INTERFACE_COMPILE_DEFINITIONS OWL_ENABLE_REDIS
+                INTERFACE_LINK_LIBRARIES "owl::coro;PkgConfig::HIREDIS")
+    endif ()
+    set_property(TARGET owl::owl APPEND PROPERTY
+            INTERFACE_LINK_LIBRARIES owl::redis)
 endif ()
