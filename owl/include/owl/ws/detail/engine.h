@@ -51,7 +51,7 @@
 #include "owl/http/request.h"
 #include "owl/ws/detail/handshake.h"
 #include "owl/ws/detail/session.h"
-#include "owl/ws/detail/upgrade.h"
+#include "owl/http/upgrade.h"
 
 namespace owl::ws::detail {
     [[nodiscard]] inline wslay_event_context_ptr ctx_of(const Session* session) noexcept {

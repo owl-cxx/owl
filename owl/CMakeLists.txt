@@ -17,7 +17,6 @@ target_sources(owl INTERFACE
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/server.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/core/drivers.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/core/method.h"
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/core/metrics.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/core/state.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/core/token.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/core/config.h"
@@ -29,9 +28,11 @@ target_sources(owl INTERFACE
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/http/auth.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/http/cookie.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/http/detail/finish.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/http/detail/metrics.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/http/policy.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/http/request.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/http/response.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/http/upgrade.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/routing/detail/endpoint.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/routing/detail/layer.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/routing/detail/pattern.h"
@@ -50,7 +51,6 @@ target_sources(owl INTERFACE
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/ws/detail/handshake.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/ws/detail/session.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/ws/detail/engine.h"
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/ws/detail/upgrade.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/ws/detail/views.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/owl/ws/detail/routes.h"
 )
@@ -160,6 +160,7 @@ if (BUILD_TESTING)
     owl_add_test(test_method)
     owl_add_test(test_request)
     owl_add_test(test_parse_query)
+    owl_add_test(test_parse)
     owl_add_test(test_view_map)
     owl_add_test(test_response)
     owl_add_test(test_cookie)

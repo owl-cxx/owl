@@ -167,7 +167,7 @@ namespace owl {
 }
 
 template <>
-struct std::formatter<owl::Request> : std::formatter<std::string_view> {
+struct std::formatter<owl::Request> final : std::formatter<std::string_view> {
     template <typename Context>
     auto format(const owl::Request& req, Context& ctx) const {
         return std::formatter<std::string_view>::format(std::format("{} {}", req.method(), req.path()), ctx);

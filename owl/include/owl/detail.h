@@ -15,8 +15,8 @@
 #include "owl/coro/loop_scheduler.h"
 #include "owl/core/config.h"
 #include "owl/core/drivers.h"
-#include "owl/core/metrics.h"
 #include "owl/http/detail/finish.h"
+#include "owl/http/detail/metrics.h"
 #include "owl/http/request.h"
 #include "owl/routing/router.h"
 #include "owl/ws/detail/engine.h"
@@ -140,7 +140,7 @@ namespace owl::detail {
     };
 
     template <typename S>
-    struct Dispatcher {
+    struct Dispatcher final {
         h2o_handler_t super;
         const Router<S>* router;
         const MiddlewareChain<S>* server_layers;
@@ -152,14 +152,22 @@ namespace owl::detail {
     // came back. The exchange's clock starts before the try, so a handler
     // that throws is still charged the time it spent unwinding; a throw
     // from anywhere in the run is answered with the 500 floor.
+    //
+    // The tether is this frame's own local so that it outlives the Job,
+    // which is what a handler still on another thread needs when its
+    // request is disposed. *leash_out is how the Job finds it.
     template <typename S>
     static coro::task<> run_handler(
         const Handler<S>* const handler,
         Request* const request,
         MatchedChains<S>* const chains,
         const MiddlewareChain<S>* const server_layers,
-        const Context<S>* const context
+        const Context<S>* const context,
+        coro::tether** const leash_out
     ) {
+        coro::tether leash;
+        *leash_out = &leash;
+        co_await leash.adopt();
         const Exchange exchange{};
         try {
             const Next<S> next{chains->splice(server_layers), handler, context};
@@ -190,10 +198,30 @@ namespace owl::detail {
     // which Next views in place, and the task that runs them. The chains
     // live here rather than in the coroutine frame so they are neither
     // zeroed nor copied on the way in (see MatchedChains).
+    //
+    // "Die together" has one exception. A reset stream or a closed
+    // connection disposes the pool while the handler is still suspended,
+    // and destroying the frame is the cancellation -- but only a frame
+    // parked on this loop can be destroyed. One that hopped to a pool is
+    // queued or running on another thread. That one is let go instead: the
+    // tether is cut, and the loop destroys the chain when it hops back
+    // rather than resuming it into a request that no longer exists.
     template <typename S>
     struct Job final {
         MatchedChains<S> chains;
         coro::task<> work;
+        coro::tether* leash = nullptr;
+
+        Job() = default;
+
+        // done() first: the tether is a local of the frame's body, gone
+        // once the body has finished.
+        ~Job() {
+            if (leash != nullptr && !work.done() && leash->cut()) (void)work.release();
+        }
+
+        Job(const Job&) = delete;
+        Job& operator=(const Job&) = delete;
 
         [[nodiscard]] static Job* make(h2o_mem_pool_t* const pool) {
             void* const memory = h2o_mem_alloc_shared(pool, sizeof(Job), [](void* const object) {
@@ -212,7 +240,7 @@ namespace owl::detail {
         ) {
             // The frame must outlive this call: a handler that parks on I/O
             // is resumed later, and the pool's dispose is what frees it.
-            work = run_handler(handler, request, &chains, server_layers, context);
+            work = run_handler(handler, request, &chains, server_layers, context, &leash);
             work.start();
         }
     };

@@ -112,25 +112,38 @@ namespace owl::detail {
         h2o_add_header_by_str(&req->pool, &req->res.headers, name.data(), name.size(), 0, nullptr, copy.base, copy.len);
     }
 
+    // The response starts before the first chunk exists -- an event
+    // stream's client is owed its headers now, not at the first event --
+    // so a generator that throws does so on a response already under way.
+    // Nothing may escape from here: the caller's answer to an exception is
+    // the 500 floor, which would start a second response on this request.
+    // The stream is ended in error instead, which resets an HTTP/2 stream
+    // and closes an HTTP/1 connection: the client sees a body cut short,
+    // never one that looks complete.
     inline coro::task<void> write_stream(h2o_req_t* const req, coro::async_generator<std::string> gen) {
         auto* const channel = stream_channel::make(req);
         h2o_start_response(req, &channel->super);
         const await_proceed proceed{.channel = channel};
 
-        while (!proceed.halted()) {
-            auto chunk = co_await gen.next();
-            if (!chunk.has_value()) break;
-            if (chunk->empty()) continue;
-            if (proceed.halted()) break;
+        bool failed = false;
+        try {
+            while (!proceed.halted()) {
+                auto chunk = co_await gen.next();
+                if (!chunk.has_value()) break;
+                if (chunk->empty()) continue;
+                if (proceed.halted()) break;
 
-            auto buf = h2o_iovec_init(chunk->data(), chunk->size());
-            h2o_send(req, &buf, 1, H2O_SEND_STATE_IN_PROGRESS);
+                auto buf = h2o_iovec_init(chunk->data(), chunk->size());
+                h2o_send(req, &buf, 1, H2O_SEND_STATE_IN_PROGRESS);
 
-            if (!co_await proceed) break;
+                if (!co_await proceed) break;
+            }
+        } catch (...) {
+            failed = true;
         }
 
         if (!channel->client_gone) {
-            h2o_send(req, nullptr, 0, H2O_SEND_STATE_FINAL);
+            h2o_send(req, nullptr, 0, failed ? H2O_SEND_STATE_ERROR : H2O_SEND_STATE_FINAL);
         }
     }
 

@@ -7,7 +7,7 @@
 #include <coro/task.h>
 
 #include "owl/ws/controller.h"
-#include "owl/ws/detail/upgrade.h"
+#include "owl/http/upgrade.h"
 #include "owl/ws/socket.h"
 
 namespace owl::detail {

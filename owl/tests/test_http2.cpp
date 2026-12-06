@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -7,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -18,6 +21,9 @@
 
 #include <h2o.h>
 
+#include <coro/algo/when_all.h>
+#include <coro/algo/when_any.h>
+#include <coro/executors/static_thread_pool.h>
 #include <coro/task.h>
 
 #include <owl/extract/extractors.h>
@@ -43,6 +49,95 @@ namespace {
 
     owl::Response crumbs(owl::CookieView<"a"> a, owl::CookieView<"b"> b) {
         return owl::Response::ok(std::format("{}|{}", a.value, b.value));
+    }
+
+    std::atomic<bool> parked_entered{false};
+    std::atomic<bool> parked_destroyed{false};
+    std::atomic<bool> parked_finished{false};
+
+    struct Tripwire final {
+        ~Tripwire() {
+            parked_destroyed.store(true);
+        }
+    };
+
+    coro::task<owl::Response> park(owl::loop_scheduler loop) {
+        const Tripwire wire{};
+        parked_entered.store(true);
+        co_await loop.schedule_after(std::chrono::seconds{30});
+        parked_finished.store(true);
+        co_return owl::Response::ok("late");
+    }
+
+    std::atomic<bool> away_entered{false};
+    std::atomic<bool> away_release{false};
+    std::atomic<bool> away_destroyed{false};
+    std::atomic<bool> away_resumed{false};
+
+    struct AwayWire final {
+        ~AwayWire() {
+            away_destroyed.store(true);
+        }
+    };
+
+    coro::static_thread_pool& side_pool() {
+        static coro::static_thread_pool pool{1};
+        return pool;
+    }
+
+    // Leaves the loop, stays away until the test says so, comes back.
+    coro::task<owl::Response> away(owl::loop_scheduler loop) {
+        const AwayWire wire{};
+        co_await side_pool().schedule();
+        away_entered.store(true);
+        while (!away_release.load()) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        co_await loop.schedule();
+        away_resumed.store(true);
+        co_return owl::Response::ok("late");
+    }
+
+    std::atomic<bool> sibling_destroyed{false};
+    std::atomic<bool> sibling_woke{false};
+
+    struct SiblingWire final {
+        ~SiblingWire() {
+            sibling_destroyed.store(true);
+        }
+    };
+
+    coro::task<> leaves_and_returns(owl::loop_scheduler loop) {
+        co_await side_pool().schedule();
+        away_entered.store(true);
+        while (!away_release.load()) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        co_await loop.schedule();
+    }
+
+    // Parked on the loop, and due to wake while the test is still watching.
+    coro::task<> wakes_shortly(owl::loop_scheduler loop) {
+        const SiblingWire wire{};
+        co_await loop.schedule_after(std::chrono::milliseconds{60});
+        sibling_woke.store(true);
+    }
+
+    coro::task<owl::Response> fans_out(owl::loop_scheduler loop) {
+        const AwayWire wire{};
+        co_await coro::when_all(leaves_and_returns(loop), wakes_shortly(loop));
+        away_resumed.store(true);
+        co_return owl::Response::ok("late");
+    }
+
+    coro::task<owl::Response> races(owl::loop_scheduler loop) {
+        const Tripwire wire{};
+        parked_entered.store(true);
+        co_await coro::when_any(wakes_shortly(loop), loop.schedule_after(std::chrono::seconds{30}));
+        parked_finished.store(true);
+        co_return owl::Response::ok("late");
+    }
+
+    [[nodiscard]] bool eventually(const std::atomic<bool>& flag) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (!flag.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        return flag.load();
     }
 
     // HPACK integers (RFC 7541 §5.1) and strings (§5.2, never Huffman):
@@ -216,6 +311,10 @@ namespace {
             send_all(frame(H2O_HTTP2_FRAME_TYPE_HEADERS, H2O_HTTP2_FRAME_FLAG_END_HEADERS | H2O_HTTP2_FRAME_FLAG_END_STREAM, stream, block));
         }
 
+        void reset(const std::uint32_t stream) const {
+            send_all(frame(H2O_HTTP2_FRAME_TYPE_RST_STREAM, 0, stream, std::string_view{"\0\0\0\x08", 4}));
+        }
+
         // What a browser sends to open a WebSocket over HTTP/2 (RFC 8441).
         void connect_websocket(const std::uint32_t stream, const std::string_view path) {
             std::string block;
@@ -359,4 +458,86 @@ TEST(Http2, SplitCookieFieldsAreOneCookieString) {
     const auto answer = client.answer(1);
     EXPECT_EQ(answer.status, 200);
     EXPECT_EQ(answer.body, "1|2");
+}
+
+// A reset stream disposes its request at once, handler parked or not: the
+// frame dies with the pool, and that destruction is the cancellation.
+TEST(Http2, ResetStreamDestroysTheParkedHandler) {
+    for (auto* const flag : {&parked_entered, &parked_destroyed, &parked_finished}) flag->store(false);
+    auto router = owl::Router<AppState>::make().route<"/park">(owl::get(park));
+    LiveWorker worker{router};
+    Client client{worker.port};
+    client.preface();
+    client.get(1, "/park");
+    ASSERT_TRUE(eventually(parked_entered));
+    client.reset(1);
+    EXPECT_TRUE(eventually(parked_destroyed));
+    EXPECT_FALSE(parked_finished.load());
+}
+
+// The same reset while the handler is on a pool thread: the frame cannot
+// be destroyed from the loop, so it is destroyed when it hops back, and
+// never resumed into the request that is gone.
+TEST(Http2, ResetStreamWhileTheHandlerIsOnAnotherThread) {
+    for (auto* const flag : {&away_entered, &away_release, &away_destroyed, &away_resumed}) flag->store(false);
+    auto router = owl::Router<AppState>::make().route<"/away">(owl::get(away)).route<"/version">(owl::get(version));
+    LiveWorker worker{router};
+    Client client{worker.port};
+    client.preface();
+    client.get(1, "/away");
+    ASSERT_TRUE(eventually(away_entered));
+    client.reset(1);
+    // A second request answered proves the reset was processed, and so
+    // that the request was disposed with its handler still away.
+    client.get(3, "/version");
+    EXPECT_EQ(client.answer(3).status, 200);
+    EXPECT_FALSE(away_destroyed.load());
+    away_release.store(true);
+    EXPECT_TRUE(eventually(away_destroyed));
+    EXPECT_FALSE(away_resumed.load());
+}
+
+// Two children, one on a pool thread and one parked on the loop. The one
+// at home is destroyed with the request -- left alone it would wake and
+// run on -- and the rest of the handler when the other comes back.
+TEST(Http2, ResetStreamWhileOneChildOfAGroupIsAway) {
+    for (auto* const flag : {&away_entered, &away_release, &away_destroyed, &away_resumed, &sibling_destroyed, &sibling_woke}) {
+        flag->store(false);
+    }
+    auto router = owl::Router<AppState>::make().route<"/fan">(owl::get(fans_out)).route<"/version">(owl::get(version));
+    LiveWorker worker{router};
+    Client client{worker.port};
+    client.preface();
+    client.get(1, "/fan");
+    ASSERT_TRUE(eventually(away_entered));
+    client.reset(1);
+    client.get(3, "/version");
+    EXPECT_EQ(client.answer(3).status, 200);
+    EXPECT_TRUE(sibling_destroyed.load());
+    EXPECT_FALSE(away_destroyed.load());
+    std::this_thread::sleep_for(std::chrono::milliseconds{120});
+    EXPECT_FALSE(sibling_woke.load());
+    away_release.store(true);
+    EXPECT_TRUE(eventually(away_destroyed));
+    EXPECT_FALSE(away_resumed.load());
+}
+
+// A race abandoned by its handler takes its children with it: the one due
+// to finish first must not find the handler it would have continued.
+TEST(Http2, ResetStreamWhileTheHandlerRacesTwoChildren) {
+    for (auto* const flag : {&parked_entered, &parked_destroyed, &parked_finished, &sibling_destroyed, &sibling_woke}) {
+        flag->store(false);
+    }
+    auto router = owl::Router<AppState>::make().route<"/race">(owl::get(races));
+    LiveWorker worker{router};
+    Client client{worker.port};
+    client.preface();
+    client.get(1, "/race");
+    ASSERT_TRUE(eventually(parked_entered));
+    client.reset(1);
+    EXPECT_TRUE(eventually(parked_destroyed));
+    EXPECT_TRUE(sibling_destroyed.load());
+    std::this_thread::sleep_for(std::chrono::milliseconds{120});
+    EXPECT_FALSE(sibling_woke.load());
+    EXPECT_FALSE(parked_finished.load());
 }

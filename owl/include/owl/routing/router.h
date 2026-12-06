@@ -44,7 +44,7 @@ namespace owl {
     // ========================================================================
 
     template <typename... Endpoints>
-    class MethodRouter {
+    class MethodRouter final {
     public:
         constexpr explicit MethodRouter(Endpoints... endpoints) : endpoints_(endpoints...) {
         }
@@ -166,7 +166,7 @@ namespace owl {
     }
 
     template <typename S>
-    class Router {
+    class Router final {
     public:
         [[nodiscard]] static Router make() {
             return Router{};

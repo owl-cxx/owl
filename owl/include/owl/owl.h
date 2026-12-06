@@ -19,6 +19,7 @@
 #include "owl/http/policy.h"
 #include "owl/http/request.h"
 #include "owl/http/response.h"
+#include "owl/http/upgrade.h"
 #include "owl/routing/basic_auth.h"
 #include "owl/routing/cors.h"
 #include "owl/routing/middleware.h"

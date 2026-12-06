@@ -52,7 +52,7 @@ namespace owl {
     // header from an unparseable one, so FromContext drives the lookup and
     // keeps the two failures apart.
     template <fstr::fstr Pattern, Parseable T = std::string>
-    struct Header {
+    struct Header final {
         // The header name as written in the pattern, for error messages.
         static constexpr std::string_view name = Pattern.view();
         T value{};
@@ -66,7 +66,7 @@ namespace owl {
     // header table, which outlives the handler; reach for Header instead
     // when the value is meant to be typed.
     template <fstr::fstr Pattern>
-    struct HeaderView {
+    struct HeaderView final {
         // The header name as written in the pattern, for error messages.
         static constexpr std::string_view name = Pattern.view();
         std::string_view value;
@@ -95,7 +95,7 @@ namespace owl {
     // and unparseable are kept apart by FromContext. `owl::cookie`,
     // lower-case, is the Set-Cookie side.
     template <fstr::fstr Pattern, Parseable T = std::string>
-    struct Cookie {
+    struct Cookie final {
         // The cookie name as written in the pattern, for error messages.
         static constexpr std::string_view name = Pattern.view();
         T value{};
@@ -107,7 +107,7 @@ namespace owl {
     // A request cookie left as text. The view points into the request's
     // header table, which outlives the handler.
     template <fstr::fstr Pattern>
-    struct CookieView {
+    struct CookieView final {
         static constexpr std::string_view name = Pattern.view();
         std::string_view value;
 
@@ -128,7 +128,7 @@ namespace owl {
     // does not fit T is a different complaint than one that is not JSON at
     // all. The failure mapping lives in FromContext<Json<T>>.
     template <typename T = nlohmann::json>
-    struct Json {
+    struct Json final {
         // The decoded tree, or the converted value for a concrete T.
         T value;
     };
@@ -138,7 +138,7 @@ namespace owl {
     // simply absent, and extraction reports it as a miss. As with Header,
     // there is no extract(): missing and malformed must stay distinguishable.
     template <fstr::fstr Pattern, Parseable T>
-    struct Path {
+    struct Path final {
         // The parameter name as written in the pattern, for error messages.
         static constexpr std::string_view name = Pattern.view();
         T value{};
@@ -151,7 +151,7 @@ namespace owl {
     // A route parameter left as text. The view points into the request's
     // normalized path, which lives as long as the request does.
     template <fstr::fstr Pattern>
-    struct PathView {
+    struct PathView final {
         // The parameter name as written in the pattern, for error messages.
         static constexpr std::string_view name = Pattern.view();
         std::string_view value;
@@ -173,7 +173,7 @@ namespace owl {
     // there is no extract(): a bare optional cannot separate a missing
     // parameter from one that does not parse.
     template <fstr::fstr Pattern, Parseable T>
-    struct Query {
+    struct Query final {
         // The parameter name as written in the pattern, for error messages.
         static constexpr std::string_view name = Pattern.view();
         T value{};
@@ -186,7 +186,7 @@ namespace owl {
     // A query-string parameter left as text, borrowed from the parsed
     // query string, which lives as long as the request does.
     template <fstr::fstr Pattern>
-    struct QueryView {
+    struct QueryView final {
         // The parameter name as written in the pattern, for error messages.
         static constexpr std::string_view name = Pattern.view();
         std::string_view value;

@@ -31,7 +31,7 @@ namespace owl {
         // The chains a request runs through, outermost first: a view into
         // whoever collected them, which outlives any Next walking it.
         template <typename S>
-        struct ChainSpan {
+        struct ChainSpan final {
             const MiddlewareChain<S>* const * data;
             std::size_t count;
         };

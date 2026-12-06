@@ -63,7 +63,7 @@ namespace owl {
                     throw std::invalid_argument(std::format("owl::BasicAuth: OWL_BASIC_USERS entry {} is not user:password", position));
                 }
                 if (!config.users.emplace(entry.substr(0, colon), entry.substr(colon + 1)).second) {
-                    throw std::invalid_argument(std::format("owl::BasicAuth: OWL_BASIC_USERS lists {} twice", entry.substr(0, colon)));
+                    throw std::invalid_argument(std::format("owl::BasicAuth: OWL_BASIC_USERS entry {} repeats an earlier user", position));
                 }
             }
             return config;

@@ -96,7 +96,7 @@ namespace owl {
     // The body always exists, possibly empty, so there is no failure to
     // map; the specialization exists so BodyView is extractable at all.
     template <>
-    struct FromContext<BodyView> {
+    struct FromContext<BodyView> final {
         template <typename S>
         std::expected<BodyView, KickToken> operator()(const Context<S>&, const Request& req) const noexcept {
             return BodyView::extract(req);
@@ -108,7 +108,7 @@ namespace owl {
     // mistake -- 400 either way. Path is the exception; see its
     // specialization for why.
     template <fstr::fstr Pattern, typename T>
-    struct FromContext<Header<Pattern, T>> {
+    struct FromContext<Header<Pattern, T>> final {
         using TargetType = Header<Pattern, T>;
 
         template <typename S>
@@ -119,7 +119,7 @@ namespace owl {
 
     // lift() handles everything: a view lookup fails only by absence.
     template <fstr::fstr Pattern>
-    struct FromContext<HeaderView<Pattern>> {
+    struct FromContext<HeaderView<Pattern>> final {
         using TargetType = HeaderView<Pattern>;
 
         template <typename S>
@@ -131,7 +131,7 @@ namespace owl {
     // Same two failures as Header, same 400: a cookie is request metadata
     // the client controls.
     template <fstr::fstr Pattern, Parseable T>
-    struct FromContext<Cookie<Pattern, T>> {
+    struct FromContext<Cookie<Pattern, T>> final {
         using TargetType = Cookie<Pattern, T>;
 
         template <typename S>
@@ -141,7 +141,7 @@ namespace owl {
     };
 
     template <fstr::fstr Pattern>
-    struct FromContext<CookieView<Pattern>> {
+    struct FromContext<CookieView<Pattern>> final {
         using TargetType = CookieView<Pattern>;
 
         template <typename S>
@@ -157,7 +157,7 @@ namespace owl {
     // with exceptions off and reports through the discarded sentinel, so
     // the no-JSON path never pays for unwinding.
     template <typename T>
-    struct FromContext<Json<T>> {
+    struct FromContext<Json<T>> final {
         template <typename S>
         std::expected<Json<T>, KickToken> operator()(const Context<S>&, const Request& req) const {
             const auto content_type = req.header("content-type");
@@ -184,7 +184,7 @@ namespace owl {
     // resource that is otherwise well addressed, which is why their
     // failures stay 400.
     template <fstr::fstr Pattern, typename T>
-    struct FromContext<Path<Pattern, T>> {
+    struct FromContext<Path<Pattern, T>> final {
         using TargetType = Path<Pattern, T>;
 
         template <typename S>
@@ -195,7 +195,7 @@ namespace owl {
 
     // Same 404 mapping as the parsed form; lift() carries it.
     template <fstr::fstr Pattern>
-    struct FromContext<PathView<Pattern>> {
+    struct FromContext<PathView<Pattern>> final {
         using TargetType = PathView<Pattern>;
 
         template <typename S>
@@ -207,7 +207,7 @@ namespace owl {
     // As with Header: 400 either way, a query parameter qualifies rather
     // than addresses.
     template <fstr::fstr Pattern, typename T>
-    struct FromContext<Query<Pattern, T>> {
+    struct FromContext<Query<Pattern, T>> final {
         using TargetType = Query<Pattern, T>;
 
         template <typename S>
@@ -218,7 +218,7 @@ namespace owl {
 
     // As with HeaderView: lift() carries the whole story.
     template <fstr::fstr Pattern>
-    struct FromContext<QueryView<Pattern>> {
+    struct FromContext<QueryView<Pattern>> final {
         using TargetType = QueryView<Pattern>;
 
         template <typename S>
@@ -230,7 +230,7 @@ namespace owl {
     // Nothing to extract, so nothing to fail: the request is its own
     // extraction.
     template <>
-    struct FromContext<RequestView> {
+    struct FromContext<RequestView> final {
         template <typename S>
         std::expected<RequestView, KickToken> operator()(const Context<S>&, const Request& req) const noexcept {
             return RequestView::extract(req);
@@ -241,7 +241,7 @@ namespace owl {
     // wiring mistake by the application author, not a caller error, which
     // is why it kicks 500 rather than anything 4xx.
     template <typename T>
-    struct FromContext<State<T>> {
+    struct FromContext<State<T>> final {
         template <typename S>
         std::expected<State<T>, KickToken> operator()(const Context<S>& ctx, const Request&) const {
             if constexpr (std::is_same_v<S, T>) {
@@ -256,7 +256,7 @@ namespace owl {
     // value, so loop_scheduler.h cannot include this header without closing
     // an include cycle through core/state.h.
     template <>
-    struct FromContext<loop_scheduler> {
+    struct FromContext<loop_scheduler> final {
         template <typename S>
         std::expected<loop_scheduler, KickToken> operator()(const Context<S>& ctx, const Request&) const {
             if (ctx.loop) return ctx.loop;
@@ -268,7 +268,7 @@ namespace owl {
     // binds the Context's own scheduler -- zero copies, the live per-worker
     // member rather than a snapshot of it.
     template <>
-    struct FromContextRef<loop_scheduler> {
+    struct FromContextRef<loop_scheduler> final {
         template <typename S>
         std::expected<const loop_scheduler*, KickToken> operator()(const Context<S>& ctx, const Request&) const {
             if (ctx.loop) return &ctx.loop;
@@ -282,7 +282,7 @@ namespace owl {
     // core/drivers.h already says both. A driver the builder never asked
     // for is a wiring mistake, so it kicks 500 rather than anything 4xx.
     template <detail::driver_type T>
-    struct FromContextRef<T> {
+    struct FromContextRef<T> final {
         template <typename S>
         std::expected<const T*, KickToken> operator()(const Context<S>& ctx, const Request&) const {
             if (const auto& slot = detail::DriverTraits<T>::slot(ctx)) return slot.get();

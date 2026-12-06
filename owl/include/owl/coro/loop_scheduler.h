@@ -22,6 +22,7 @@
 #include <h2o.h>
 
 #include <coro/concepts/delayed_scheduler.h>
+#include <coro/tether.h>
 
 namespace owl {
     namespace detail {
@@ -34,22 +35,35 @@ namespace owl {
             void (*run)(LoopJob*) = nullptr;
         };
 
-        // post()'s job: resume a continuation here.
+        // post()'s job: resume a continuation here. leash is the chain's
+        // tether when it has one, already told the frame was leaving.
         struct LoopHopMsg final : LoopJob {
             std::coroutine_handle<> waiting{};
+            coro::tether* leash{};
         };
 
         // timer is first so the h2o callback's timer pointer is the message.
-        struct LoopTimerMsg {
+        struct LoopTimerMsg final {
             h2o_timer_t timer{};
             std::coroutine_handle<> waiting{};
+            coro::tether* leash{};
         };
+
+        // The one place a posted frame comes back to life. A chain whose
+        // owner cut its tether while the frame was in transit -- a request
+        // disposed mid-hop -- is not resumed: arrive() has destroyed it, or
+        // will when its last frame gets here.
+        inline void resume_arrived(const std::coroutine_handle<> waiting, coro::tether* const leash) {
+            if (leash != nullptr && !leash->arrive()) return;
+            if (waiting) waiting.resume();
+        }
 
         inline void resume_hopped(LoopJob* const job) {
             auto* const msg = static_cast<LoopHopMsg*>(job);
             const auto waiting = msg->waiting;
+            auto* const leash = msg->leash;
             delete msg;
-            if (waiting) waiting.resume();
+            resume_arrived(waiting, leash);
         }
 
         inline void on_loop_hop(h2o_multithread_receiver_t*, h2o_linklist_t* const messages) {
@@ -63,8 +77,9 @@ namespace owl {
         inline void on_loop_timer(h2o_timer_t* const t) {
             const auto* const msg = reinterpret_cast<LoopTimerMsg*>(t);
             const auto waiting = msg->waiting;
+            auto* const leash = msg->leash;
             delete msg;
-            if (waiting) waiting.resume();
+            resume_arrived(waiting, leash);
         }
     }
 
@@ -90,13 +105,18 @@ namespace owl {
         // postable contract: callable from ordinary code. hop_ if present,
         // else a 0-delay timer (loop thread only). Fire-and-forget -- there
         // is no awaiter to unlink -- which is why schedule_after is separate.
-        void post(const std::coroutine_handle<> continuation) const {
+        //
+        // leash is the continuation's tether, for a caller that has it: the
+        // caller has already said leave(), and the loop answers arrive()
+        // before resuming. That pairing is what lets a request be disposed
+        // while its handler is between threads.
+        void post(const std::coroutine_handle<> continuation, coro::tether* const leash = nullptr) const {
             if (hop_ != nullptr) {
-                auto* const msg = new detail::LoopHopMsg{{.super = {}, .run = &detail::resume_hopped}, continuation};
+                auto* const msg = new detail::LoopHopMsg{{.super = {}, .run = &detail::resume_hopped}, continuation, leash};
                 h2o_multithread_send_message(hop_, &msg->super);
                 return;
             }
-            auto* const msg = new detail::LoopTimerMsg{.waiting = continuation};
+            auto* const msg = new detail::LoopTimerMsg{.waiting = continuation, .leash = leash};
             h2o_timer_init(&msg->timer, &detail::on_loop_timer);
             h2o_timer_link(loop_, 0, &msg->timer);
         }
@@ -105,21 +125,7 @@ namespace owl {
         // there is nowhere to go, which is what a dummy scheduler in
         // tests relies on.
         [[nodiscard]] auto schedule() const noexcept {
-            struct awaiter {
-                loop_scheduler io;
-
-                [[nodiscard]] bool await_ready() const noexcept {
-                    return io.loop_ == nullptr;
-                }
-
-                void await_suspend(const std::coroutine_handle<> h) const {
-                    io.post(h);
-                }
-
-                void await_resume() const noexcept {
-                }
-            };
-            return awaiter{*this};
+            return hop_awaiter{loop_, hop_};
         }
 
         // Parks on this loop's timer. The awaiter owns the timer so a
@@ -127,7 +133,7 @@ namespace owl {
         // milliseconds because that is h2o's tick.
         [[nodiscard]] auto
         schedule_after(const std::chrono::steady_clock::duration delay) const noexcept {
-            struct awaiter {
+            struct awaiter final {
                 h2o_timer_t timer{};
                 h2o_loop_t* loop{};
                 std::chrono::milliseconds delay{};
@@ -161,6 +167,27 @@ namespace owl {
         }
 
     private:
+        // A member rather than a local of schedule(), for the member
+        // template: the awaiting promise is where the tether is read. It
+        // carries the scheduler's two pointers because the class is not
+        // complete yet where a member of its own type would be declared.
+        struct hop_awaiter final {
+            h2o_loop_t* loop;
+            h2o_multithread_receiver_t* hop;
+
+            [[nodiscard]] bool await_ready() const noexcept {
+                return loop == nullptr;
+            }
+
+            template <typename Promise>
+            void await_suspend(const std::coroutine_handle<Promise> h) const {
+                loop_scheduler{loop, hop}.post(h, coro::leave(h));
+            }
+
+            void await_resume() const noexcept {
+            }
+        };
+
         h2o_loop_t* loop_{};
         h2o_multithread_receiver_t* hop_{};
     };

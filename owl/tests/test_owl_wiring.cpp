@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -221,6 +223,49 @@ TEST(OwlWiring, RedisCommandCompletesOnTheWorkerLoop) {
         EXPECT_TRUE((*rd)->connected());
     });
     EXPECT_EQ(resumed_on, loop_id);
+}
+
+// A caller destroyed while it is the one reading -- its request was
+// disposed mid-command -- on the worker's real reactor. Its reply still
+// arrives; the caller behind it must skip that reply and read its own, and
+// with nobody behind, the next command must.
+TEST(OwlWiring, RedisCallerDestroyedMidReadDoesNotShiftTheReplies) {
+    if (std::getenv("OWL_TEST_REDIS") == nullptr) GTEST_SKIP() << "OWL_TEST_REDIS is not set";
+    Fixture fx{false, nullptr, true};
+    const redis::client& rd = *fx.context().redis;
+
+    fx.run_on_loop([&]() -> coro::task<> {
+        co_await rd.set("owl:test:desert", "kept");
+
+        // Answered late, with a nil that must not become anyone's value.
+        const auto slow = [&]() -> coro::task<> {
+            (void)co_await rd.try_command("BLPOP", "owl:test:desert:never", "0.2");
+        };
+        std::optional<std::string> got;
+        bool done = false;
+        const auto fast = [&]() -> coro::task<> {
+            got = co_await rd.get("owl:test:desert");
+            done = true;
+        };
+
+        auto head = slow();
+        auto behind = fast();
+        head.start();
+        behind.start();
+        EXPECT_EQ(rd.in_flight(), 2u);
+        head = {};
+        EXPECT_EQ(rd.in_flight(), 1u);
+        while (!done) co_await fx.context().loop.schedule_after(std::chrono::milliseconds{5});
+        EXPECT_EQ(got, "kept");
+
+        auto alone = slow();
+        alone.start();
+        alone = {};
+        EXPECT_EQ(rd.in_flight(), 0u);
+        EXPECT_EQ(co_await rd.get("owl:test:desert"), "kept");
+        EXPECT_TRUE(rd.connected());
+        (void)co_await rd.del("owl:test:desert");
+    });
 }
 #endif
 

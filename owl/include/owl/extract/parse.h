@@ -33,7 +33,7 @@ namespace owl {
     // lives exactly as long as the request that produced it. Total: it
     // never fails, because text is already text.
     template <>
-    struct FromView<std::string_view> {
+    struct FromView<std::string_view> final {
         [[nodiscard]] std::optional<std::string_view>
         operator()(const std::string_view raw) const noexcept { return raw; }
     };
@@ -41,7 +41,7 @@ namespace owl {
     // Materializes an owned copy. That allocation is what forfeits
     // nothrow_parse below, where the other specializations keep it.
     template <>
-    struct FromView<std::string> {
+    struct FromView<std::string> final {
         [[nodiscard]] std::optional<std::string>
         operator()(const std::string_view raw) const { return std::make_optional<std::string>(raw); }
     };
@@ -51,7 +51,7 @@ namespace owl {
     // case-insensitively, and anything else is nullopt rather than an
     // error -- a flag sent as "TRUE" is still that flag.
     template <>
-    struct FromView<bool> {
+    struct FromView<bool> final {
         [[nodiscard]] std::optional<bool>
         operator()(const std::string_view raw) const noexcept {
             using util::eq_ci;
@@ -71,14 +71,15 @@ namespace owl {
     // malformed parameter would pass as a prefix. Empty input is rejected
     // up front for the same reason -- it parses as nothing at all.
     template <std::integral T> requires (!std::same_as<T, bool>)
-    struct FromView<T> {
+    struct FromView<T> final {
         [[nodiscard]] std::optional<T>
         operator()(std::string_view raw) const noexcept {
             if (raw.empty()) return std::nullopt;
             if constexpr (std::is_signed_v<T>) {
                 if (raw.front() == '+') {
                     raw.remove_prefix(1);
-                    if (raw.empty()) return std::nullopt;
+                    // One sign, not two: from_chars would read "+-5" as -5.
+                    if (raw.empty() || raw.front() == '-') return std::nullopt;
                 }
             }
             T out{};

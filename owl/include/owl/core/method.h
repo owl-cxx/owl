@@ -81,7 +81,7 @@ namespace owl {
 }
 
 template <>
-struct std::formatter<owl::Method, char> : std::formatter<std::string_view, char> {
+struct std::formatter<owl::Method, char> final : std::formatter<std::string_view, char> {
     auto format(const owl::Method method, auto& ctx) const {
         return std::formatter<std::string_view, char>::format(owl::to_string(method), ctx);
     }

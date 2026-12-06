@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <gtest/gtest.h>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -21,10 +22,12 @@ namespace {
         bool final_state{};
         std::size_t sends{};
         std::vector<bool> in_progress{};
+        h2o_send_state_t last_state{};
 
         static void on_send(h2o_ostream_t* const self, h2o_req_t*, h2o_sendvec_t* const bufs, const std::size_t bufcnt, const h2o_send_state_t state) {
             auto* const capture = reinterpret_cast<Capture*>(self);
             ++capture->sends;
+            capture->last_state = state;
             capture->in_progress.push_back(h2o_send_state_is_in_progress(state));
             capture->final_state = !h2o_send_state_is_in_progress(state);
             for (std::size_t i = 0; i < bufcnt; ++i) {
@@ -114,6 +117,11 @@ namespace {
         for (auto& chunk : chunks) {
             co_yield std::move(chunk);
         }
+    }
+
+    owl::StreamBody one_chunk_then_throws() {
+        co_yield std::string{"a"};
+        throw std::runtime_error("source lost");
     }
 
     owl::StreamBody no_chunks() {
@@ -277,7 +285,7 @@ TEST(Response, RedirectAcceptsExplicitStatus) {
     Fixture fixture;
     fixture.run(owl::Response::redirect("/new", 301).send(&fixture.req));
     EXPECT_EQ(fixture.req.res.status, 301);
-    EXPECT_STREQ(fixture.req.res.reason, "Unknown");
+    EXPECT_STREQ(fixture.req.res.reason, "Moved Permanently");
     EXPECT_EQ(fixture.value("location"), "/new");
 }
 
@@ -641,4 +649,54 @@ TEST(Response, StageUpgradeCarriesMiddlewareHeaders) {
     EXPECT_EQ(staged.get(), raw);
     EXPECT_NE(h2o_find_header_by_str(&req.res.headers, H2O_STRLIT("x-layer"), -1), -1);
     h2o_mem_clear_pool(&req.pool);
+}
+
+// The factories store h2o's lower-case names; a handler naming the same
+// header its own way must replace it, not send a second field.
+TEST(Response, HeaderSetUnderAnotherCaseReplacesTheFactoryOne) {
+    Fixture fixture;
+    fixture.run(owl::Response::ok("<p>hi</p>").header("Content-Type", "text/html").send(&fixture.req));
+    const auto found = fixture.values("content-type");
+    ASSERT_EQ(found.size(), 1u);
+    EXPECT_EQ(found[0], "text/html");
+}
+
+TEST(Response, HeaderLookupIgnoresCase) {
+    const auto response = owl::Response::ok("hi").header("Vary", "Origin");
+    EXPECT_EQ(response.header("vary"), "Origin");
+    EXPECT_EQ(response.header("VARY"), "Origin");
+    EXPECT_EQ(response.header("CONTENT-TYPE"), "text/plain; charset=utf-8");
+}
+
+// A value that ends its own line would carry the rest out as a header of
+// the sender's choosing.
+TEST(Response, HeaderThatCouldBreakItsLineIsRefused) {
+    EXPECT_THROW((void)owl::Response::ok("hi").header("x-a", "b\r\nset-cookie: stolen=1"), std::invalid_argument);
+    EXPECT_THROW((void)owl::Response::ok("hi").header("x-a", "b\nc"), std::invalid_argument);
+    EXPECT_THROW((void)owl::Response::ok("hi").header("x-a", std::string_view{"b\0c", 3}), std::invalid_argument);
+    EXPECT_THROW((void)owl::Response::ok("hi").header("x a", "b"), std::invalid_argument);
+    EXPECT_THROW((void)owl::Response::ok("hi").header("x-a: b\r\nx-c", "d"), std::invalid_argument);
+    EXPECT_THROW((void)owl::Response::ok("hi").header("", "b"), std::invalid_argument);
+    EXPECT_THROW((void)owl::Response::redirect("/next\r\nset-cookie: stolen=1"), std::invalid_argument);
+    EXPECT_THROW((void)owl::Response::body("hi", "text/plain\r\nx: y"), std::invalid_argument);
+}
+
+TEST(Response, RedirectHasItsReasonPhrase) {
+    Fixture fixture;
+    fixture.run(owl::Response::redirect("/next").send(&fixture.req));
+    EXPECT_STREQ(fixture.req.res.reason, "Found");
+    EXPECT_STREQ(owl::policy::reason_phrase(308), "Permanent Redirect");
+}
+
+// The response is already under way when a generator throws, so the
+// exception must not reach the caller, whose answer is a second response;
+// the stream ends in error instead of looking complete.
+TEST(Response, StreamThatThrowsEndsInErrorAndDoesNotEscape) {
+    Fixture fixture;
+    fixture.run(owl::Response::stream(one_chunk_then_throws(), "text/plain").send(&fixture.req));
+    fixture.drain();
+    EXPECT_EQ(fixture.capture.body, "a");
+    EXPECT_EQ(fixture.capture.last_state, H2O_SEND_STATE_ERROR);
+    ASSERT_TRUE(fixture.sending.done());
+    EXPECT_NO_THROW(fixture.sending.result());
 }

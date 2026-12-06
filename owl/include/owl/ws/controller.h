@@ -89,12 +89,12 @@ namespace owl::ws::detail {
     concept HasExtractors = requires { typename C::Extractors; };
 
     template <typename C>
-    struct extractors_of {
+    struct extractors_of final {
         using type = std::tuple<>;
     };
 
     template <HasExtractors C>
-    struct extractors_of<C> {
+    struct extractors_of<C> final {
         using type = typename C::Extractors;
     };
 

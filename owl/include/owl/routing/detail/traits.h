@@ -16,30 +16,30 @@ namespace owl::detail {
     // A handler naming State<T> only makes sense on a Router<T>.
     // route() proves the match at compile time.
     template <class T>
-    struct state_of {
+    struct state_of final {
         static constexpr bool is_state = false;
         using type = void;
     };
 
     template <class T>
-    struct state_of<State<T>> {
+    struct state_of<State<T>> final {
         static constexpr bool is_state = true;
         using type = T;
     };
 
     // Which path parameter an extractor names, empty if it names none.
     template <class T>
-    struct path_param_of {
+    struct path_param_of final {
         static constexpr std::string_view value{};
     };
 
     template <fstr::fstr Pattern>
-    struct path_param_of<PathView<Pattern>> {
+    struct path_param_of<PathView<Pattern>> final {
         static constexpr std::string_view value = Pattern.view();
     };
 
     template <fstr::fstr Pattern, Parseable T>
-    struct path_param_of<Path<Pattern, T>> {
+    struct path_param_of<Path<Pattern, T>> final {
         static constexpr std::string_view value = Pattern.view();
     };
 }

@@ -26,6 +26,48 @@ namespace owl::util {
         return std::ranges::equal(a, b, eq_char_ci);
     }
 
+    // The pair that makes a hashed container key on a field name the way
+    // the wire does. FNV-1a over the lowered bytes: names are short, and
+    // equal-ignoring-case must hash equal. Transparent, so a string_view
+    // looks up without building a string.
+    struct hash_ci final {
+        using is_transparent = void;
+
+        [[nodiscard]] std::size_t operator()(const std::string_view text) const noexcept {
+            std::size_t h = 14695981039346656037ull;
+            for (const char c : text) {
+                h ^= static_cast<std::size_t>(std::tolower(static_cast<unsigned char>(c)));
+                h *= 1099511628211ull;
+            }
+            return h;
+        }
+    };
+
+    struct equal_ci final {
+        using is_transparent = void;
+
+        [[nodiscard]] bool operator()(const std::string_view a, const std::string_view b) const noexcept {
+            return eq_ci(a, b);
+        }
+    };
+
+    // A field value that would end its own line carries whatever follows
+    // as a header of the attacker's choosing -- a redirect to a location
+    // read from the query is all it takes. NUL is refused with CR and LF
+    // because a C-string reader downstream would stop there.
+    [[nodiscard]] constexpr bool is_field_value(const std::string_view value) noexcept {
+        return value.find_first_of(std::string_view{"\r\n\0", 3}) == std::string_view::npos;
+    }
+
+    // A field name is a token (RFC 9110 5.6.2); the separators that could
+    // break the line or the name are what matter here.
+    [[nodiscard]] constexpr bool is_field_name(const std::string_view name) noexcept {
+        if (name.empty()) return false;
+        return std::ranges::none_of(name, [](const char c) {
+            return static_cast<unsigned char>(c) <= ' ' || c == ':' || c == 0x7f;
+        });
+    }
+
     [[nodiscard]] constexpr bool is_word_char(const char c) noexcept {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
     }

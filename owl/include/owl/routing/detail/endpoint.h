@@ -13,7 +13,7 @@
 
 namespace owl::detail {
     template <Method M, typename R, typename... Args>
-    struct Endpoint {
+    struct Endpoint final {
         R (*handler)(Args...);
     };
 

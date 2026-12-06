@@ -4,9 +4,17 @@
 // middleware threads through next() -- headers are the only thing added
 // on the way out. Factories name the usual shapes; a free constructor
 // would leave Content-Type unset.
+//
+// A header is one entry whatever case it is named in: the factories store
+// h2o's lower-case token names, a handler writes "Content-Type", and two
+// entries would go out as two fields. Every name and value is checked on
+// the way in, and one that could break its line throws
+// std::invalid_argument -- which a handler leaves to become the 500
+// floor, the right answer to a redirect built from hostile input.
 
 #include <concepts>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -24,8 +32,8 @@
 #include "cookie.h"
 #include "detail/finish.h"
 #include "policy.h"
+#include "upgrade.h"
 #include "owl/util/util.h"
-#include "owl/ws/detail/upgrade.h"
 
 namespace owl {
     using StreamBody = coro::async_generator<std::string>;
@@ -122,14 +130,11 @@ namespace owl {
         }
 
         // What a layer on the way out sees of a header set further in, so
-        // it can merge (Vary) rather than clobber. Names are kept as given
-        // and compared case-insensitively, as on the wire; a scan of a
-        // handful of entries costs less than normalising every insert.
+        // it can merge (Vary) rather than clobber. Any case finds it.
         [[nodiscard]] std::optional<std::string_view> header(const std::string_view name) const noexcept {
-            for (const auto& [key, value] : headers_) {
-                if (util::eq_ci(key, name)) return std::string_view{value};
-            }
-            return std::nullopt;
+            const auto it = headers_.find(name);
+            if (it == headers_.end()) return std::nullopt;
+            return std::string_view{it->second};
         }
 
         template <typename Self>
@@ -168,7 +173,12 @@ namespace owl {
               has_body_(std::holds_alternative<std::string>(body)) {
         }
 
+        static void require_value(const std::string_view value) {
+            if (!util::is_field_value(value)) throw std::invalid_argument("response header value contains CR, LF or NUL");
+        }
+
         void add_token_header(const h2o_token_t* const token, const std::string_view value) {
+            require_value(value);
             if (token == H2O_TOKEN_SET_COOKIE) {
                 cookies_.emplace_back(value);
                 return;
@@ -177,10 +187,15 @@ namespace owl {
         }
 
         void set_token_header(const h2o_token_t* const token, const std::string_view value) {
+            require_value(value);
             headers_.insert_or_assign({token->buf.base, token->buf.len}, std::string{value});
         }
 
+        // The first spelling of a name is the one kept, and so the one
+        // HTTP/1 sends; a later set under another case replaces the value.
         void add_header(const std::string_view name, const std::string_view value) {
+            if (!util::is_field_name(name)) throw std::invalid_argument("response header name is not a token");
+            require_value(value);
             headers_.insert_or_assign(std::string{name}, std::string{value});
         }
 
@@ -208,6 +223,6 @@ namespace owl {
         const bool has_body_{false};
 
         std::vector<std::string> cookies_{};
-        std::unordered_map<std::string, std::string> headers_;
+        std::unordered_map<std::string, std::string, util::hash_ci, util::equal_ci> headers_;
     };
 }

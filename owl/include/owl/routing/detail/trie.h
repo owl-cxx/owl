@@ -34,7 +34,7 @@ namespace owl {
 
 namespace owl::detail {
     template <typename S>
-    struct RouteNode {
+    struct RouteNode final {
         std::string label; // this node's literal segment
         std::string param_name; // set on a parameter child
         std::vector<std::unique_ptr<RouteNode>> literals; // sorted by label
@@ -109,7 +109,7 @@ namespace owl::detail {
     // its coroutine frame, costing 272 bytes of frame plus the memset that
     // zeroed them, on every request.
     template <typename S>
-    struct MatchedChains {
+    struct MatchedChains final {
         // Deliberately not zero-initialised: only [1, 1 + count) is ever
         // read, and count is set before any read. Value-initialising this
         // was ~272 bytes of memset per request for an array that is
@@ -135,7 +135,7 @@ namespace owl::detail {
     // written in place and cut back on backtrack, so a branch that fails
     // leaves nothing behind for the next one tried.
     template <typename S>
-    struct Walk {
+    struct Walk final {
         const std::string_view* segments;
         std::size_t count;
         Method method;

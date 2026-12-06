@@ -49,7 +49,7 @@ namespace owl::detail {
 
 #ifdef OWL_ENABLE_POSTGRESQL
     template <>
-    struct DriverTraits<sql::pool<sql::psql>> {
+    struct DriverTraits<sql::pool<sql::psql>> final {
         using type = sql::pool<sql::psql>;
         using config = sql::psql::config;
 
@@ -74,7 +74,7 @@ namespace owl::detail {
 
 #ifdef OWL_ENABLE_SQLITE
     template <>
-    struct DriverTraits<sql::pool<sql::sqlite>> {
+    struct DriverTraits<sql::pool<sql::sqlite>> final {
         using type = sql::pool<sql::sqlite>;
         using config = sql::sqlite::config;
 
@@ -101,7 +101,7 @@ namespace owl::detail {
 
 #ifdef OWL_ENABLE_REDIS
     template <>
-    struct DriverTraits<redis::client> {
+    struct DriverTraits<redis::client> final {
         using type = redis::client;
         using config = redis::config;
 

@@ -49,6 +49,14 @@ coro::task<owl::Response> calc(const owl::loop_scheduler& loop, owl::Path<"n", i
 }
 ```
 
+### When the client goes away
+
+A request can end before its handler does: an HTTP/2 client resets the stream, or the connection closes. owl cancels the handler by destroying its coroutine where it is suspended, so locals are destroyed and nothing after the `co_await` runs. Everything owl hands a handler is safe to be waiting on when that happens — a timer, a pool checkout, a query, a Redis command. A handler that has hopped to another thread (`pool.schedule()`, a sqlite query) cannot be destroyed from the loop; it finishes what it is doing there and is destroyed when it hops back, without being resumed.
+
+The same holds inside `coro::when_all` and `coro::when_any`. Children parked on the loop are destroyed with the request; a child on another thread is waited for, and the handler goes when the last one is back. A child that leaves the loop has to return to it before it finishes — everything owl ships does, and `coro::resume_on(loop)` does it for your own pool work.
+
+One rule follows: the request's memory is gone at that moment, so **copy what your own code on another thread needs** before hopping. A `PathView` or `BodyView` read on a pool thread is a view into a request that may no longer exist. Passing one to a query is fine: the sqlite driver, the only one that leaves the loop, copies a view argument before it goes.
+
 ## Responses
 
 `Response` is untyped so middleware can `co_await next()` and return the same object. Factories fix status and body together: `ok`, `json`, `body`, `stream`, `sse`, `error`, `no_content`, `redirect`. Headers chain on afterwards.
@@ -60,6 +68,8 @@ owl::Response login(owl::RequestView) {
            .set_cookie({.name = "sid", .value = token, .http_only = true});
 }
 ```
+
+A header is one entry whatever case it is named in, so `.header("Content-Type", …)` replaces the type a factory set instead of sending a second field. A name that is not a token, or a value containing CR, LF or NUL, throws `std::invalid_argument` — left alone, that becomes a 500, which is the right answer to a `redirect` built from hostile input. A `stream` or `sse` body whose generator throws ends the response in error (the client sees it cut short) because the headers have already gone.
 
 `set_cookie` appends instead of replacing, because `Set-Cookie` is the one response header that legitimately repeats. `sse()` frames each chunk as `data: …\n\n` and sets `cache-control: no-cache`. It does not send `Connection` — that header is hop-by-hop and belongs to h2o.
 
@@ -312,12 +322,12 @@ Each box below is one turn of that worker's `h2o_evloop_run`:
 
 | Directory  | Holds                                                                                       |
 |------------|---------------------------------------------------------------------------------------------|
+| `coro/`    | `loop_scheduler` and `loop_reactor`: the request's event loop as a `coro` scheduler and reactor |
 | `core/`    | vocabulary types: `Method`, `Config`, `State`, `Context`, `KickToken` |
 | `util/`    | `view_map`, string helpers, base64                                                          |
 | `http/`    | `Request`, `Response`, cookies, reason phrases; `detail/` for send/finish                   |
 | `extract/` | parsing, extractor types, and the `FromContext` dispatch                                    |
 | `routing/` | the route trie, `Router`, middleware                                                        |
-| `coro/`    | `loop_scheduler`, which hops work back onto the request's event loop                        |
 | `ws/`      | `Message`, `Socket`, controller sugar; handshake and engine in `detail/`                    |
 | `server.h` | h2o workers, listeners, and the dispatch entry point                                        |
 

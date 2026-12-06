@@ -61,7 +61,7 @@ namespace owl {
 }
 
 template <>
-struct std::formatter<owl::same_site> : std::formatter<std::string_view> {
+struct std::formatter<owl::same_site> final : std::formatter<std::string_view> {
     template <typename Context>
     auto format(const owl::same_site policy, Context& ctx) const {
         return std::formatter<std::string_view>::format(owl::to_string(policy), ctx);
@@ -69,7 +69,7 @@ struct std::formatter<owl::same_site> : std::formatter<std::string_view> {
 };
 
 template <>
-struct std::formatter<owl::cookie> : std::formatter<std::string_view> {
+struct std::formatter<owl::cookie> final : std::formatter<std::string_view> {
     template <typename Context>
     auto format(const owl::cookie& c, Context& ctx) const {
         return std::formatter<std::string_view>::format(owl::format_cookie(c), ctx);

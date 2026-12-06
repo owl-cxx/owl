@@ -17,12 +17,12 @@ namespace owl {
 }
 
 namespace owl::detail {
-    struct Segment {
+    struct Segment final {
         std::string_view text; // literal text, or the parameter name
         bool is_param = false;
     };
 
-    struct PatternInfo {
+    struct PatternInfo final {
         bool ok = false;
         std::size_t count = 0;
         std::size_t params = 0;

@@ -287,6 +287,17 @@ TEST_F(EnvIsolated, MakeRejectsMalformedEntries) {
     }
 }
 
+// A startup error ends up in logs; it names where the entry is, not who.
+TEST_F(EnvIsolated, MakeErrorsNeverCarryEntryText) {
+    setenv("OWL_BASIC_USERS", "alice:a,alice:b", 1);
+    try {
+        (void)owl::BasicAuth::make();
+        FAIL() << "a repeated user was accepted";
+    } catch (const std::invalid_argument& e) {
+        EXPECT_EQ(std::string_view{e.what()}.find("alice"), std::string_view::npos) << e.what();
+    }
+}
+
 TEST_F(EnvIsolated, MadeConfigGuardsARouter) {
     setenv("OWL_BASIC_USERS", "alice:s3cret", 1);
     const auto router = guarded(owl::BasicAuth::make());

@@ -134,7 +134,7 @@ namespace owl::ws {
 // So a controller can write unordered_map<Socket, ...> directly. By const&,
 // so hashing costs no refcount.
 template <>
-struct std::hash<owl::ws::Socket> {
+struct std::hash<owl::ws::Socket> final {
     std::size_t operator()(const owl::ws::Socket& sock) const noexcept {
         return std::hash<const void*>{}(sock.id());
     }

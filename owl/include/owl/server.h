@@ -27,7 +27,7 @@ namespace owl {
     template <typename S>
     class Server final {
     public:
-        class Builder {
+        class Builder final {
         public:
             // Throws rather than replacing: a silently swapped router hides
             // registration the second router's handlers never see.
