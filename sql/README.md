@@ -48,7 +48,11 @@ auto tn = co_await sql::try_execute<"...">(pg, name);                           
 literal. Arguments may be `bool`, integers, floats, `std::string`,
 `std::string_view`, C strings and literals, `sql::blob` (`std::vector<std::byte>`),
 `sql::blob_view`, `std::nullopt`, and `std::optional` of any of those (empty is NULL).
-Anything else fails to compile.
+Anything else fails to compile. An argument has to stay alive until the call is
+awaited to its end, as any `const&` parameter of a coroutine does. A view is the
+exception on sqlite, where the statement runs on the connection's thread: what a
+`std::string_view`, C string or `sql::blob_view` points at is copied before the hop,
+so it may be a view into a request that is disposed mid-query.
 
 Arguments are borrowed for the life of the task: await in the same expression
 that built it. `co_await sql::query<"...">(pg, x)` is right; naming the task and
@@ -106,6 +110,10 @@ const auto total = co_await sql::transaction(pg, [](auto tx) -> coro::task<std::
 
 `BEGIN`, the body, then `COMMIT` on a value or `ROLLBACK` on an error, returned
 as-is. A body that throws is rolled back and rethrown with the connection kept.
+A `COMMIT` that fails is rolled back too — sqlite's `SQLITE_BUSY` leaves the
+transaction open — and its error returned. A transaction whose coroutine is
+destroyed partway (the request it served was cancelled) abandons its connection
+rather than return it mid-transaction.
 The body must return `coro::task<std::expected<T, sql::error>>`, where `T` may be
 `void`, and takes the transaction source by value or by reference; it is a `source`, so every query
 function works on it. `transaction` takes only a pool: nesting is a compile error.
@@ -123,8 +131,11 @@ sql::pool<sql::sqlite> db{{.path = "app.db"}, sql::scheduler_ref{hop}};
 A pool is used from one thread and has no locks. Connections open lazily up to
 `connections`; a checkout takes an idle one or waits FIFO; a released connection
 goes straight to the first waiter; a broken one is discarded and replaced.
-`close()` fails waiting checkouts with `closed`. The reactor or scheduler must
-outlive the pool, and a pool must outlive its leases.
+`close()` fails waiting checkouts with `closed`. A checkout or query whose
+coroutine is destroyed while it waits leaves nothing behind: its place in the
+queue, the slot it was opening and a connection it had been handed all pass to
+the next waiter, and a psql connection caught mid-query is discarded. The
+reactor or scheduler must outlive the pool, and a pool must outlive its leases.
 
 ## In owl
 

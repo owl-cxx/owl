@@ -2,8 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 
@@ -183,6 +185,37 @@ TEST(Sqlite, CompletionsResumeOnTheScheduler) {
         const auto hop_id = std::this_thread::get_id();
         (void)co_await sql::try_query<"SELECT 1">(fx.db);
         EXPECT_EQ(std::this_thread::get_id(), hop_id);
+    }());
+}
+
+// The statement runs on the connection's own thread, and a view handed to
+// it may not live that long -- a request's path, when the request is reset
+// mid-query. The slow statement holds the thread while the buffers go.
+TEST(Sqlite, ABorrowedArgumentIsCopiedBeforeTheHop) {
+    fixture fx{"borrowed"};
+    coro::sync_wait([&]() -> coro::task<> {
+        co_await fx.io.schedule();
+        const auto c = co_await sql::sqlite::connection::open({.path = fx.file.path.string()}, fx.io);
+        (void)co_await (*c)->execute<"CREATE TABLE t(s TEXT, b BLOB, o TEXT)">();
+
+        auto text = std::make_unique<std::string>(64, 'x');
+        auto bytes = std::make_unique<sql::blob>(64, std::byte{7});
+        const std::string_view s{*text};
+        const sql::blob_view b{*bytes};
+        const std::optional<std::string_view> o{s};
+        auto slow = (*c)->execute<
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000) SELECT count(*) FROM n">();
+        auto insert = (*c)->execute<"INSERT INTO t VALUES ($1, $2, $3)">(s, b, o);
+        slow.start();
+        insert.start();
+        text.reset();
+        bytes.reset();
+        while (!insert.done()) co_await fx.io.schedule();
+
+        const auto r = co_await (*c)->execute<"SELECT s, length(b), o FROM t">();
+        EXPECT_EQ((*r)[0][0].as<std::string>(), std::string(64, 'x'));
+        EXPECT_EQ((*r)[0][1].as<std::int64_t>(), 64);
+        EXPECT_EQ((*r)[0][2].as<std::string>(), std::string(64, 'x'));
     }());
 }
 

@@ -10,7 +10,6 @@
 // quotes is skipped ('' is the escape, which simply toggles twice). A $
 // not followed by digits -- dollar quoting, $identifier -- is ignored;
 // dollar-quoted bodies are documented as unsupported inside a literal.
-#pragma once
 
 #include <algorithm>
 #include <cstdint>

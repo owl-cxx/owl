@@ -131,9 +131,9 @@ namespace sql {
                     co_return lease<D>{c, this};
                 }
                 if (connections_.size() + opening_ < limit_) {
-                    ++opening_;
+                    opening_slot slot{this};
                     auto opened = co_await connection::open(cfg_, io_);
-                    --opening_;
+                    slot.release();
                     if (closed_) co_return std::unexpected(closed_error());
                     if (!opened) {
                         // The slot is free again; a waiter parked meanwhile
@@ -189,20 +189,65 @@ namespace sql {
             bool closed = false;
         };
 
+        // The destructor is for a checkout destroyed while parked -- a
+        // request disposed with its handler waiting here. The waiter is
+        // that frame's local, so it must leave both queues; and whatever
+        // it had already been woken with goes to the next in line, or a
+        // handed connection would belong to nobody and a freed slot would
+        // be forgotten.
         struct park final {
             const pool* self;
             waiter* w;
+            bool waiting = false;
 
             [[nodiscard]] bool await_ready() const noexcept {
                 return false;
             }
 
-            void await_suspend(const std::coroutine_handle<> h) const {
+            void await_suspend(const std::coroutine_handle<> h) {
                 w->h = h;
                 self->waiters_.push(w);
+                waiting = true;
             }
 
-            void await_resume() const noexcept {
+            void await_resume() noexcept {
+                waiting = false;
+            }
+
+            ~park() {
+                if (!waiting || self->waiters_.erase(w)) return;
+                self->drain_.erase(w);
+                if (w->handed != nullptr) self->give_back(w->handed);
+                else if (!w->closed) self->wake_one();
+            }
+        };
+
+        // A connection being opened counts against the limit until it
+        // exists. Scoped, because the checkout doing the opening can be
+        // destroyed mid-connect: a count left behind would shrink the pool
+        // for good -- at the default of one connection, to nothing. On
+        // that path the freed slot is offered to a waiter, as a failed
+        // open offers it.
+        struct opening_slot final {
+            const pool* self;
+            bool held = true;
+
+            explicit opening_slot(const pool* const owner) noexcept : self(owner) {
+                ++self->opening_;
+            }
+
+            opening_slot(const opening_slot&) = delete;
+            opening_slot& operator=(const opening_slot&) = delete;
+
+            void release() noexcept {
+                held = false;
+                --self->opening_;
+            }
+
+            ~opening_slot() {
+                if (!held) return;
+                --self->opening_;
+                self->wake_one();
             }
         };
 

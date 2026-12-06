@@ -18,6 +18,7 @@
 
 #include <coro/concepts/scheduler.h>
 #include <coro/io/reactor_ref.h>
+#include <coro/tether.h>
 
 namespace sql {
     using reactor_ref = coro::reactor_ref;
@@ -30,27 +31,13 @@ namespace sql {
         explicit scheduler_ref(const S& scheduler) noexcept : ctx_(&scheduler), post_(&post_thunk<S>) {
         }
 
-        void post(const std::coroutine_handle<> h) const {
-            if (ctx_ != nullptr) post_(ctx_, h);
+        void post(const std::coroutine_handle<> h, coro::tether* const leash = nullptr) const {
+            if (ctx_ != nullptr) post_(ctx_, h, leash);
             else h.resume();
         }
 
         [[nodiscard]] auto schedule() const noexcept {
-            struct awaiter final {
-                scheduler_ref self;
-
-                [[nodiscard]] bool await_ready() const noexcept {
-                    return !self;
-                }
-
-                void await_suspend(const std::coroutine_handle<> h) const {
-                    self.post_(self.ctx_, h);
-                }
-
-                void await_resume() const noexcept {
-                }
-            };
-            return awaiter{*this};
+            return awaiter{ctx_, post_};
         }
 
         [[nodiscard]] explicit operator bool() const noexcept {
@@ -58,11 +45,39 @@ namespace sql {
         }
 
     private:
-        using post_fn = void (*)(const void*, std::coroutine_handle<>);
+        // A member rather than a local of schedule(), for the member
+        // template that reads the awaiting chain's tether.
+        struct awaiter final {
+            const void* ctx;
+            void (*post)(const void*, std::coroutine_handle<>, coro::tether*);
 
+            [[nodiscard]] bool await_ready() const noexcept {
+                return ctx == nullptr;
+            }
+
+            template <typename Promise>
+            void await_suspend(const std::coroutine_handle<Promise> h) const {
+                post(ctx, h, coro::tether_of(h));
+            }
+
+            void await_resume() const noexcept {
+            }
+        };
+
+        using post_fn = void (*)(const void*, std::coroutine_handle<>, coro::tether*);
+
+        // The tether goes only to a scheduler that answers arrive() for
+        // it; leave() is said here, and only then, so the two stay paired.
+        // Anything else gets the bare handle, as before.
         template <typename S>
-        static void post_thunk(const void* const ctx, const std::coroutine_handle<> h) {
-            static_cast<const S*>(ctx)->post(h);
+        static void post_thunk(const void* const ctx, const std::coroutine_handle<> h, coro::tether* const leash) {
+            const S& scheduler = *static_cast<const S*>(ctx);
+            if constexpr (requires { scheduler.post(h, leash); }) {
+                if (leash != nullptr) leash->leave();
+                scheduler.post(h, leash);
+            } else {
+                scheduler.post(h);
+            }
         }
 
         const void* ctx_{};

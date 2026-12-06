@@ -31,6 +31,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -185,10 +186,21 @@ namespace sql {
                 return stmts_.size();
             }
 
+            // The statement runs on this connection's thread, so whatever
+            // it binds is read there. An argument that owns its bytes is
+            // read where the caller left it: the caller's frame is parked
+            // across the hop, and stays alive even if its owner gives it
+            // up meanwhile (see coro/tether.h). A view owns nothing, and
+            // what it points at can go while the thread is still busy -- a
+            // request's path or body, when the client resets the stream --
+            // so views are copied into this frame before leaving.
             template <fstr::fstr Q, bindable... Args>
             [[nodiscard]] coro::task<std::expected<result, error>> execute(const Args&... args) {
+                const auto kept = std::make_tuple(keep(args)...);
                 co_await thread_.schedule();
-                auto out = run_on_thread<Q>(args...);
+                auto out = std::apply([this](const auto&... held) {
+                    return run_on_thread<Q>(bound(held)...);
+                }, kept);
                 co_await io_.schedule();
                 co_return out;
             }
@@ -213,6 +225,35 @@ namespace sql {
             };
 
             explicit connection(const io& io) noexcept : io_(io), thread_(1) {
+            }
+
+            template <typename T>
+            static constexpr bool borrows = std::same_as<T, blob_view> || (detail::text_like<T> && !std::same_as<T, std::string>);
+
+            // A copy of what a view points at; the address of anything else.
+            template <bindable T>
+            [[nodiscard]] static auto keep(const T& v) {
+                using U = std::remove_cvref_t<T>;
+                if constexpr (std::same_as<U, blob_view>) {
+                    return blob{v.begin(), v.end()};
+                } else if constexpr (borrows<U>) {
+                    return std::string{std::string_view{v}};
+                } else if constexpr (detail::is_optional_v<U>) {
+                    if constexpr (borrows<typename U::value_type>) return v ? std::optional{keep(*v)} : std::nullopt;
+                    else return &v;
+                } else {
+                    return &v;
+                }
+            }
+
+            template <typename T>
+            [[nodiscard]] static const T& bound(const T* const& kept) noexcept {
+                return *kept;
+            }
+
+            template <typename T>
+            [[nodiscard]] static const T& bound(const T& kept) noexcept {
+                return kept;
             }
 
             [[nodiscard]] std::expected<void, error> open_on_thread(const config& cfg) noexcept {
@@ -281,8 +322,9 @@ namespace sql {
                 return &stmts_.emplace(detail::stmt_key<Q>::id, statement{stmt, std::move(params)}).first->second;
             }
 
-            // SQLITE_STATIC everywhere: the argument outlives the step loop
-            // because the caller's frame is suspended across the hop.
+            // SQLITE_STATIC everywhere: what is bound outlives the step
+            // loop, being either the caller's own object or execute()'s
+            // copy of what a view pointed at.
             template <bindable T>
             [[nodiscard]] static int bind_at(sqlite3_stmt* const stmt, const int idx, const T& v) noexcept {
                 using U = std::remove_cvref_t<T>;

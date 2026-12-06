@@ -15,6 +15,13 @@
 // to the pool. co_await is illegal inside a catch handler, which is why
 // the exception is captured there and the rollback runs after the try.
 //
+// Two more ways out leave a transaction open, and both are closed here. A
+// COMMIT that fails has not ended it -- sqlite answers SQLITE_BUSY and
+// keeps the transaction -- so it is rolled back like a failed body. And
+// the frame itself can be destroyed between BEGIN and the end, when the
+// request it serves is disposed: nothing can be awaited from a destructor,
+// so the connection is abandoned rather than returned mid-transaction.
+//
 // transaction_body<F, D> is the callback contract: invocable with an
 // lvalue transaction_source<D>, returning exactly task<expected<T, error>>.
 // A wrong shape fails at the call site with the concept in the
@@ -63,7 +70,7 @@ namespace sql {
     struct transaction_result;
 
     template <typename T>
-    struct transaction_result<coro::task<std::expected<T, error>>> {
+    struct transaction_result<coro::task<std::expected<T, error>>> final {
         using type = T;
     };
 
@@ -90,6 +97,17 @@ namespace sql {
             const auto r = co_await conn.template execute<rollback_sql>();
             if (!r) conn.abandon();
         }
+
+        // Abandons the connection unless the transaction was seen to end.
+        template <driver D>
+        struct open_transaction final {
+            typename D::connection& conn;
+            bool ended = false;
+
+            ~open_transaction() {
+                if (!ended) conn.abandon();
+            }
+        };
     }
 
     template <driver D, transaction_body<D> F>
@@ -106,6 +124,9 @@ namespace sql {
             co_return std::unexpected(std::move(begun.error()));
         }
 
+        // After the lease, so it runs first: the lease then gives back a
+        // connection already marked, and the pool drops it.
+        detail::open_transaction<D> open{conn};
         transaction_source<D> tx{conn};
         std::optional<outcome_t> outcome;
         std::exception_ptr thrown;
@@ -116,15 +137,18 @@ namespace sql {
         }
         if (thrown) {
             co_await detail::rollback<D>(conn);
+            open.ended = true;
             std::rethrow_exception(thrown);
         }
         if (!*outcome) {
             co_await detail::rollback<D>(conn);
+            open.ended = true;
             co_return std::unexpected(std::move(outcome->error()));
         }
-        if (auto committed = co_await conn.template execute<detail::commit_sql>(); !committed) {
-            co_return std::unexpected(std::move(committed.error()));
-        }
+        auto committed = co_await conn.template execute<detail::commit_sql>();
+        if (!committed) co_await detail::rollback<D>(conn);
+        open.ended = true;
+        if (!committed) co_return std::unexpected(std::move(committed.error()));
         co_return std::move(*outcome);
     }
 }

@@ -117,15 +117,55 @@ TEST(Transaction, BeginFailureIsReportedAndTheBodyNeverRuns) {
     }());
 }
 
-TEST(Transaction, CommitFailureIsReported) {
+// A COMMIT that fails has not ended the transaction -- sqlite's BUSY keeps
+// it open -- so it is rolled back before the connection can be reused.
+TEST(Transaction, CommitFailureIsReportedAndRolledBack) {
     fixture fx;
     fx.s.runs.emplace_back(std::uint64_t{0});
     fx.s.runs.emplace_back(std::unexpected(sql::error{sql::error_kind::query, "no commit"}));
     drive([&]() -> coro::task<> {
         const auto r = co_await sql::transaction(fx.pool, [](auto) -> coro::task<outcome> { co_return 1; });
         EXPECT_STREQ(r.error().what(), "no commit");
-        EXPECT_EQ(fx.s.log, (std::vector<std::string>{"BEGIN", "COMMIT"}));
+        EXPECT_EQ(fx.s.log, (std::vector<std::string>{"BEGIN", "COMMIT", "ROLLBACK"}));
+        EXPECT_EQ(fx.s.destroyed, 0);
+        EXPECT_EQ(fx.pool.idle(), 1u);
     }());
+}
+
+TEST(Transaction, CommitFailureThenRollbackFailureAbandons) {
+    fixture fx;
+    fx.s.runs.emplace_back(std::uint64_t{0});
+    fx.s.runs.emplace_back(std::unexpected(sql::error{sql::error_kind::query, "no commit"}));
+    fx.s.runs.emplace_back(std::unexpected(sql::error{sql::error_kind::query, "no rollback"}));
+    drive([&]() -> coro::task<> {
+        const auto r = co_await sql::transaction(fx.pool, [](auto) -> coro::task<outcome> { co_return 1; });
+        EXPECT_STREQ(r.error().what(), "no commit");
+        EXPECT_EQ(fx.s.destroyed, 1);
+        EXPECT_EQ(fx.pool.size(), 0u);
+    }());
+}
+
+// The frame destroyed between BEGIN and the end: nothing can roll back
+// from a destructor, so the connection must not go back to the pool.
+TEST(Transaction, DestroyedMidBodyAbandonsTheConnection) {
+    fixture fx;
+    const auto run = [&]() -> coro::task<> {
+        (void)co_await sql::transaction(fx.pool, [&](auto tx) -> coro::task<outcome> {
+            fx.s.suspend = true;
+            (void)co_await sql::try_query<"SELECT 1">(tx);
+            co_return 1;
+        });
+    };
+    auto t = run();
+    t.start();
+    ASSERT_FALSE(t.done());
+    EXPECT_EQ(fx.s.log, (std::vector<std::string>{"BEGIN", "SELECT 1"}));
+
+    fx.s.parked.clear();
+    t = {};
+    EXPECT_EQ(fx.s.destroyed, 1);
+    EXPECT_EQ(fx.pool.size(), 0u);
+    EXPECT_EQ(fx.pool.idle(), 0u);
 }
 
 TEST(Transaction, ThrowingBodyRollsBackRethrowsAndKeepsTheConnection) {

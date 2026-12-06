@@ -282,6 +282,12 @@ namespace sql {
                     co_return std::unexpected(broken());
                 }
 
+                // From here the query is on its way and the connection is
+                // useless to anyone else until its results are drained. If
+                // this frame is destroyed before then, the lease would
+                // otherwise hand a connection mid-query to the next caller.
+                in_flight sent{this};
+
                 const coro::deadline deadline{query_timeout_};
                 for (;;) {
                     const int flushed = PQflush(conn_);
@@ -304,6 +310,7 @@ namespace sql {
                     if (raw == nullptr) break;
                     last.reset(raw);
                 }
+                sent.drained = true;
 
                 // A backend that died under us answers a FATAL result and then
                 // a bad status; the status is the truth about the connection.
@@ -333,6 +340,19 @@ namespace sql {
                   io_(io),
                   query_timeout_(query_timeout) {
             }
+
+            // Marks the connection broken unless the query's results were
+            // read to the end. Every error path has said so already; the
+            // one this exists for says nothing, because it is the frame
+            // being destroyed mid-wait.
+            struct in_flight final {
+                connection* self;
+                bool drained = false;
+
+                ~in_flight() {
+                    if (!drained) self->ok_ = false;
+                }
+            };
 
             // What one readiness wait on the connection's fd came to. nullopt
             // means ready; otherwise the error to report, with the connection

@@ -238,3 +238,78 @@ TEST(Pool, LeaseMoveTransfersOwnership) {
     moved = lease_t{};
     EXPECT_EQ(fx.pool.idle(), 1u);
 }
+
+// A checkout destroyed while parked -- its request was disposed -- must
+// leave the queue: its waiter is the dead frame's own local.
+TEST(Pool, DestroyedWaiterLeavesTheQueue) {
+    fixture fx{1};
+    std::optional<lease_t> a, b, c;
+    std::optional<sql::error> err;
+    auto t1 = take(fx.pool, a, err);
+    auto t2 = take(fx.pool, b, err);
+    auto t3 = take(fx.pool, c, err);
+    t1.start();
+    t2.start();
+    t3.start();
+    ASSERT_EQ(fx.pool.waiting(), 2u);
+
+    t2 = {};
+    EXPECT_EQ(fx.pool.waiting(), 1u);
+    a.reset();
+    EXPECT_FALSE(b);
+    EXPECT_TRUE(c);
+    c.reset();
+    EXPECT_EQ(fx.pool.idle(), 1u);
+}
+
+// Handed a connection but not yet resumed -- the hand-off was queued behind
+// the waiter that is still running -- and destroyed in that gap: the
+// connection goes back rather than to a frame that no longer exists.
+TEST(Pool, AWaiterDestroyedAfterBeingHandedAConnectionGivesItBack) {
+    fixture fx{1};
+    std::optional<lease_t> a, c;
+    std::optional<sql::error> err;
+    coro::task<> t3;
+    auto hands_on = [&]() -> coro::task<> {
+        { const auto l = co_await fx.pool.checkout(); }
+        t3 = {};
+    };
+    auto t1 = take(fx.pool, a, err);
+    auto t2 = hands_on();
+    t3 = take(fx.pool, c, err);
+    t1.start();
+    t2.start();
+    t3.start();
+    ASSERT_EQ(fx.pool.waiting(), 2u);
+
+    a.reset();
+    EXPECT_TRUE(t2.done());
+    EXPECT_FALSE(c);
+    EXPECT_EQ(fx.pool.waiting(), 0u);
+    EXPECT_EQ(fx.pool.idle(), 1u);
+}
+
+// One destroyed mid-connect must give its slot back, or the pool is one
+// connection smaller for good -- and at a limit of one, empty.
+TEST(Pool, DestroyedOpenerFreesItsSlotForAWaiter) {
+    fixture fx{1};
+    fx.s.suspend_open = true;
+    std::optional<lease_t> a, b;
+    std::optional<sql::error> err;
+    auto t1 = take(fx.pool, a, err);
+    auto t2 = take(fx.pool, b, err);
+    t1.start();
+    t2.start();
+    ASSERT_EQ(fx.pool.waiting(), 1u);
+    ASSERT_EQ(fx.s.opened, 1);
+
+    fx.s.parked.clear();
+    t1 = {};
+    EXPECT_EQ(fx.pool.waiting(), 0u);
+    EXPECT_EQ(fx.s.opened, 2);
+    fx.s.suspend_open = false;
+    fx.s.resume_all();
+    EXPECT_TRUE(b);
+    EXPECT_FALSE(err);
+    b.reset();
+}
