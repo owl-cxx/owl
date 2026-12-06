@@ -43,7 +43,7 @@ namespace coro {
     // exists so `task | schedule_on(sched)` works without allocating
     // anything or knowing the task's type up front.
     template <typename SCHEDULER>
-    struct schedule_on_transform {
+    struct schedule_on_transform final {
         explicit schedule_on_transform(SCHEDULER& sched) noexcept : scheduler(sched) {
         }
 

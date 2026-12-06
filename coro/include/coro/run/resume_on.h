@@ -11,6 +11,7 @@
 // have completed elsewhere. Same two forms as schedule_on: direct and
 // pipe (`task | resume_on(sched)`).
 
+#include <exception>
 #include <type_traits>
 #include <utility>
 
@@ -22,6 +23,13 @@ namespace coro {
     // handing the result back. t is moved into the wrapper's frame, and
     // the result is stored there across the hop.
     //
+    // An exception makes the same hop: the promise is about where the
+    // caller continues, and a caller that catches is still a caller. It is
+    // captured and rethrown after the hop because co_await is illegal
+    // inside a handler. The outcome crosses in the slot a task keeps its
+    // own in, which already knows how to hold a value, a reference or an
+    // exception and to hand back whichever it got.
+    //
     // Constrained on SCHEDULER as deduced -- `const pool` for a const
     // argument -- not on a cv-stripped copy of it. schedule() is not const,
     // so stripping the const would admit a const scheduler at the signature
@@ -29,20 +37,21 @@ namespace coro {
     // requires-clause cannot see the failure.
     template <typename SCHEDULER, typename T> requires scheduler<SCHEDULER>
     [[nodiscard]] auto resume_on(SCHEDULER& sched, task<T> t) -> task<T> {
-        if constexpr (std::is_void_v<T>) {
-            co_await std::move(t);
-            co_await sched.schedule();
-        } else {
-            T result = co_await std::move(t);
-            co_await sched.schedule();
-            co_return result;
+        detail::result_slot<T> outcome;
+        try {
+            if constexpr (std::is_void_v<T>) co_await std::move(t);
+            else outcome.set_value(co_await std::move(t));
+        } catch (...) {
+            outcome.set_exception(std::current_exception());
         }
+        co_await sched.schedule();
+        co_return outcome.take();
     }
 
     // The pipe form's carrier: just a reference to the scheduler, so
     // `task | resume_on(sched)` works without knowing the task's type.
     template <typename SCHEDULER>
-    struct resume_on_transform {
+    struct resume_on_transform final {
         explicit resume_on_transform(SCHEDULER& sched) noexcept : scheduler(sched) {
         }
 

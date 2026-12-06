@@ -52,15 +52,42 @@ namespace {
         static_cast<void>(co_await std::move(gone));
     }
 
-    // Suspends on something nothing will ever resume: the one thing get()
-    // cannot drive through.
-    coro::task<int> parks_then_returns() {
-        co_await std::suspend_always{};
-        co_return 1;
+    // Stands in for an executor: it keeps the handle it was given, the way
+    // a pool's queue would.
+    struct keep_handle final {
+        std::coroutine_handle<>* slot;
+
+        [[nodiscard]] bool await_ready() const noexcept {
+            return false;
+        }
+
+        void await_suspend(const std::coroutine_handle<> h) const noexcept {
+            *slot = h;
+        }
+
+        void await_resume() const noexcept {
+        }
+    };
+
+    struct flag_on_exit final {
+        bool* flag;
+
+        ~flag_on_exit() {
+            *flag = true;
+        }
+    };
+
+    coro::task<> parks_on_an_executor(std::coroutine_handle<>& held, bool& destroyed) {
+        const flag_on_exit wire{&destroyed};
+        co_await keep_handle{&held};
     }
 
-    coro::task<> parks_void() {
-        co_await std::suspend_always{};
+    // Suspends on something get() cannot drive through. The handle goes to
+    // the test, which stands in for the executor and frees the frame get()
+    // left to it.
+    coro::task<int> parks_then_returns(std::coroutine_handle<>& held) {
+        co_await keep_handle{&held};
+        co_return 1;
     }
 }
 
@@ -144,14 +171,48 @@ TEST(Task, ReferenceResultRejectsTemporaries) {
 // exactly that -- not as "finished without a result", which describes a
 // different bug, and not as success.
 TEST(Task, GetOnASuspendedBodyReportsTheSuspension) {
+    std::coroutine_handle<> held;
     try {
-        static_cast<void>(parks_then_returns().get());
+        static_cast<void>(parks_then_returns(held).get());
         FAIL() << "get() returned from a body that never finished";
     } catch (const std::logic_error& e) {
         EXPECT_NE(std::string_view{e.what()}.find("suspended"), std::string_view::npos) << e.what();
     }
+    ASSERT_TRUE(held);
+    held.destroy();
 }
 
 TEST(Task, VoidGetOnASuspendedBodyThrows) {
-    EXPECT_THROW(parks_void().get(), std::logic_error);
+    std::coroutine_handle<> held;
+    bool destroyed = false;
+    EXPECT_THROW(parks_on_an_executor(held, destroyed).get(), std::logic_error);
+    ASSERT_TRUE(held);
+    held.destroy();
+}
+
+// The throw must not free the frame on its way out: whatever the body
+// suspended on still holds the handle and will resume it.
+TEST(Task, GetOnASuspendedBodyLeavesTheFrameToItsExecutor) {
+    std::coroutine_handle<> held;
+    bool destroyed = false;
+    EXPECT_THROW(parks_on_an_executor(held, destroyed).get(), std::logic_error);
+    EXPECT_FALSE(destroyed);
+    ASSERT_TRUE(held);
+    held.destroy();
+    EXPECT_TRUE(destroyed);
+}
+
+TEST(Task, ReleaseGivesUpTheFrameUndestroyed) {
+    std::coroutine_handle<> held;
+    bool destroyed = false;
+    {
+        auto t = parks_on_an_executor(held, destroyed);
+        t.start();
+        const auto frame = t.release();
+        EXPECT_FALSE(t);
+        EXPECT_EQ(frame.address(), held.address());
+    }
+    EXPECT_FALSE(destroyed);
+    held.destroy();
+    EXPECT_TRUE(destroyed);
 }

@@ -49,6 +49,32 @@ namespace {
         co_return std::this_thread::get_id();
     }
 
+    // The hop is owed on the way out through an exception too: a caller
+    // that catches continues, and it was promised where.
+    coro::task<std::thread::id> thread_after_failed_resume_on(coro::static_thread_pool& pool) {
+        try {
+            static_cast<void>(co_await coro::resume_on(pool, boom()));
+        } catch (const std::runtime_error&) {
+        }
+        co_return std::this_thread::get_id();
+    }
+
+    coro::task<std::thread::id> thread_after_failed_resume_on_void(coro::static_thread_pool& pool) {
+        try {
+            co_await coro::resume_on(pool, []() -> coro::task<> {
+                throw std::runtime_error("boom");
+                co_return;
+            }());
+        } catch (const std::runtime_error&) {
+        }
+        co_return std::this_thread::get_id();
+    }
+
+    coro::task<int*> address_through_resume_on(coro::static_thread_pool& pool, int& slot) {
+        int& ref = co_await coro::resume_on(pool, give_ref(slot));
+        co_return &ref;
+    }
+
     // Six consecutive schedule() hops; round-robin assignment must place
     // adjacent hops on different workers.
     coro::task<> rotation_probe(coro::static_thread_pool& pool, std::thread::id* seen) {
@@ -128,6 +154,18 @@ TEST(Scheduling, ResumeOnVoidOverloadMovesContinuation) {
     const auto caller = std::this_thread::get_id();
     coro::static_thread_pool pool{4};
     EXPECT_NE(coro::sync_wait(thread_after_resume_on_void(pool)), caller);
+}
+
+TEST(Scheduling, ResumeOnMovesContinuationEvenWhenTheTaskThrows) {
+    coro::static_thread_pool pool{1};
+    EXPECT_NE(coro::sync_wait(thread_after_failed_resume_on(pool)), std::this_thread::get_id());
+    EXPECT_NE(coro::sync_wait(thread_after_failed_resume_on_void(pool)), std::this_thread::get_id());
+}
+
+TEST(Scheduling, ResumeOnCarriesAReferenceResultAcrossTheHop) {
+    coro::static_thread_pool pool{1};
+    int slot = 5;
+    EXPECT_EQ(coro::sync_wait(address_through_resume_on(pool, slot)), &slot);
 }
 
 TEST(Scheduling, RoundRobinRotatesAdjacentWorkers) {

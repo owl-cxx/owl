@@ -109,6 +109,29 @@ TEST(WaiterQueue, TwoLinksKeepTwoQueuesIndependent) {
     EXPECT_EQ(by_next.pop(), &b);
 }
 
+// What a waiter destroyed while parked needs: out from anywhere, with the
+// order of the rest, the tail and the count all intact.
+TEST(WaiterQueue, EraseTakesANodeOutFromAnywhere) {
+    queue q;
+    node a{.id = 1}, b{.id = 2}, c{.id = 3}, d{.id = 4}, stranger{.id = 9};
+    for (node* const n : {&a, &b, &c, &d}) q.push(n);
+
+    EXPECT_FALSE(q.erase(&stranger));
+    EXPECT_TRUE(q.erase(&b));
+    EXPECT_EQ(b.next, nullptr);
+    EXPECT_FALSE(q.erase(&b));
+    EXPECT_TRUE(q.erase(&a));
+    EXPECT_TRUE(q.erase(&d));
+    EXPECT_EQ(q.size(), 1u);
+    EXPECT_EQ(q.front(), &c);
+
+    // The tail moved back to c, so a push lands behind it.
+    q.push(&a);
+    EXPECT_EQ(q.pop(), &c);
+    EXPECT_EQ(q.pop(), &a);
+    EXPECT_TRUE(q.empty());
+}
+
 // The point of the drain: each resumed waiter resumes the next before it
 // returns, which without queueing would nest four deep.
 TEST(ResumeDrain, ChainedResumptionsRunInOrderAndNeverNest) {
@@ -139,4 +162,32 @@ TEST(ResumeDrain, ChainedResumptionsRunInOrderAndNeverNest) {
     EXPECT_EQ(order, (std::vector<int>{0, 1, 2, 3}));
     EXPECT_EQ(deepest, 1);
     EXPECT_FALSE(drain.draining());
+}
+
+// A waiter woken during a drain is only queued; destroyed before its turn,
+// it must not be resumed when the turn comes.
+TEST(ResumeDrain, AnErasedNodeIsNotResumed) {
+    coro::resume_drain<node, &node::ready_next> drain;
+    node first{.id = 1}, doomed{.id = 2}, last{.id = 3};
+    std::vector<int> order;
+
+    auto follower = [&](node& self) -> detached {
+        co_await park{&self};
+        order.push_back(self.id);
+    };
+    auto leader = [&]() -> detached {
+        co_await park{&first};
+        order.push_back(first.id);
+        drain.resume(&doomed);
+        drain.resume(&last);
+        EXPECT_TRUE(drain.erase(&doomed));
+        EXPECT_FALSE(drain.erase(&doomed));
+    };
+    follower(doomed);
+    follower(last);
+    leader();
+
+    drain.resume(&first);
+    EXPECT_EQ(order, (std::vector<int>{1, 3}));
+    doomed.h.destroy();
 }

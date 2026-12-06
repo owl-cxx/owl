@@ -6,6 +6,7 @@
 // which are its only callers; each decides for itself how a child is held
 // (see child_storage_t and run_child's Stored parameter).
 
+#include <cassert>
 #include <coroutine>
 #include <exception>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <utility>
 
 #include "coro/concepts/awaitable.h"
+#include "coro/tether.h"
 
 namespace coro::detail {
     // Where one child's outcome lands. Owned by the combinator, not by the
@@ -21,7 +23,7 @@ namespace coro::detail {
     // produced it. A reference result is kept as a pointer, as task's own
     // result_slot does: std::optional cannot hold a reference.
     template <typename T>
-    struct slot {
+    struct slot final {
         using stored = std::conditional_t<std::is_reference_v<T>, std::remove_reference_t<T>*, T>;
 
         std::optional<stored> value;
@@ -56,9 +58,9 @@ namespace coro::detail {
     // owns it: the last thing it does is hand control to whoever should run
     // next, and the frame is reclaimed by ~leaf afterwards.
     template <typename State>
-    class leaf {
+    class leaf final {
     public:
-        struct promise_type {
+        struct promise_type final {
             leaf get_return_object() noexcept {
                 return leaf{std::coroutine_handle<promise_type>::from_promise(*this)};
             }
@@ -80,6 +82,8 @@ namespace coro::detail {
                 // completing in a chain do not grow the stack by N frames.
                 std::coroutine_handle<> await_suspend(
                     const std::coroutine_handle<promise_type> self) noexcept {
+                    assert((self.promise().tether_ == nullptr || self.promise().branch.at_home()) &&
+                           "a tethered when_all/when_any child finished off its home thread: hop back first (resume_on)");
                     return self.promise().state->child_finished(self.promise().index);
                 }
 
@@ -104,6 +108,14 @@ namespace coro::detail {
 
             State* state = nullptr;
             std::size_t index = 0;
+
+            // This child's own tether, and -- once the group is awaited by
+            // a tethered chain -- its address, which is what the tasks
+            // beneath it inherit. One per child rather than the parent's
+            // shared: cutting the chain has to tell the children that are
+            // away from those that can be destroyed on the spot.
+            tether branch;
+            tether* tether_ = nullptr;
         };
 
         leaf() noexcept = default;
@@ -139,6 +151,48 @@ namespace coro::detail {
 
         void start() const {
             if (handle_ && !handle_.done()) handle_.resume();
+        }
+
+        // Said before start(), with the awaiting chain's tether or null.
+        void attach(tether* const trunk) const noexcept {
+            if (trunk == nullptr || !handle_) return;
+            auto& promise = handle_.promise();
+            promise.branch.join(*trunk);
+            promise.tether_ = &promise.branch;
+        }
+
+        // The awaiting chain was cut. A child wholly at home is destroyed
+        // here and now (true); one with a frame away is left for that
+        // frame's arrival, and passes the cut down to its own group.
+        [[nodiscard]] bool sever() noexcept {
+            if (!handle_ || handle_.done()) return false;
+            const tether& branch = handle_.promise().branch;
+            if (branch.away()) {
+                branch.sever();
+                return false;
+            }
+            handle_.destroy();
+            handle_ = {};
+            return true;
+        }
+
+        // Destroys a child that was started and has not finished (true).
+        // One with a frame away cannot be, and goes on alone instead.
+        [[nodiscard]] bool cancel() noexcept {
+            if (!handle_ || handle_.done()) return false;
+            if (handle_.promise().branch.away()) {
+                handle_.promise().branch.detach();
+                return false;
+            }
+            handle_.destroy();
+            handle_ = {};
+            return true;
+        }
+
+        // The group is over and this child may not be: it no longer
+        // answers to the chain that awaited the group.
+        void orphan() const noexcept {
+            if (handle_) handle_.promise().branch.detach();
         }
 
     private:

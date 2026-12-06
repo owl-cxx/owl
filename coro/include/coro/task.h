@@ -9,6 +9,8 @@
 #include <utility>
 #include <variant>
 
+#include "coro/tether.h"
+
 namespace coro {
     namespace detail {
         // Holds the outcome of a coroutine body: a value, an exception, or
@@ -116,7 +118,7 @@ namespace coro {
     // Marked nodiscard because the type is lazy: dropping the returned task means
     // the body never executes at all, which is never what the caller wanted.
     template <typename T = void>
-    class [[nodiscard]] task {
+    class [[nodiscard]] task final {
         // An rvalue-reference result would store the address of whatever was
         // co_returned, exactly as T& does -- but without T&'s guarantee that
         // the argument named something outliving the co_return statement, so
@@ -127,11 +129,15 @@ namespace coro {
     public:
         // The compiler-facing half of the type. It decides when the body
         // suspends, where the result goes, and who runs next when it ends.
-        struct promise_type : detail::returns<T> {
+        struct promise_type final : detail::returns<T> {
             // Who to resume once this body finishes. noop_coroutine is the
             // identity element here -- it means "nobody is waiting" -- so the
             // final transfer below needs no null check and no special case.
             std::coroutine_handle<> continuation_{std::noop_coroutine()};
+
+            // The chain's tether, inherited from whoever awaits this task;
+            // null for a chain nobody tethered. See tether.h.
+            tether* tether_ = nullptr;
 
             // Builds the task object handed back to whoever called the coroutine.
             task get_return_object() noexcept {
@@ -225,6 +231,14 @@ namespace coro {
             if (h_ && !h_.done()) h_.resume();
         }
 
+        // Gives the frame up without destroying it, leaving this task empty.
+        // For an owner that can no longer destroy the frame itself -- part
+        // of the chain is on another thread -- and has arranged for whoever
+        // brings it back to do so (see tether.h).
+        [[nodiscard]] std::coroutine_handle<> release() noexcept {
+            return std::exchange(h_, {});
+        }
+
         // The value, once done() reports the task has finished.
         T result() & {
             if (!h_) throw std::logic_error("result() on an empty task");
@@ -237,12 +251,16 @@ namespace coro {
         // or a reactor is still parked when resume() returns. That is
         // reported as what it is -- take() would otherwise call it "finished
         // without a result" for a value task and say nothing at all for a
-        // void one, and either way this task's destructor would then free a
-        // frame the executor still holds.
+        // void one. The frame is let go of first: get() is &&-qualified, so
+        // this task is usually a temporary that dies as the exception
+        // unwinds, and its destructor would free a frame the executor
+        // still holds. A leak is the one outcome here that is not a
+        // use-after-free.
         T get() && {
             if (!h_) throw std::logic_error("get() on an empty task");
             if (!h_.done()) h_.resume();
             if (!h_.done()) {
+                h_ = {};
                 throw std::logic_error("get() on a task that suspended on external work; drive it with sync_wait or an executor instead");
             }
             return h_.promise().take();
@@ -260,34 +278,41 @@ namespace coro {
         // await throws instead of resuming a finished coroutine. It also means the frame is released when the co_await
         // expression ends, rather than whenever the variable leaves scope.
         auto operator co_await() && {
-            struct awaiter {
-                // Owns the frame for the duration of the await.
-                task t_;
-
-                // Never ready: the task has not been started yet, so there is
-                // always something to transfer control to.
-                bool await_ready() const noexcept {
-                    return false;
-                }
-
-                // Records the caller as the continuation, then switches to the
-                // task's frame directly instead of nesting a resume() call.
-                std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting) const noexcept {
-                    t_.h_.promise().continuation_ = awaiting;
-                    return t_.h_;
-                }
-
-                // Delivers the finished task's value, or rethrows what it threw.
-                T await_resume() const {
-                    return t_.h_.promise().take();
-                }
-            };
-
             if (!h_) throw std::logic_error("co_await on an empty task (already awaited, or moved from)");
             return awaiter{std::move(*this)};
         }
 
     private:
+        // A member rather than a local of operator co_await: a local class
+        // cannot have a member template, and await_suspend is one.
+        struct awaiter final {
+            // Owns the frame for the duration of the await.
+            task t_;
+
+            // Never ready: the task has not been started yet, so there is
+            // always something to transfer control to.
+            bool await_ready() const noexcept {
+                return false;
+            }
+
+            // Records the caller as the continuation, then switches to the
+            // task's frame directly instead of nesting a resume() call. A
+            // template so the caller's promise is visible: that is where
+            // the chain's tether is read from.
+            template <typename Promise>
+            std::coroutine_handle<> await_suspend(const std::coroutine_handle<Promise> awaiting) const noexcept {
+                auto& promise = t_.h_.promise();
+                promise.continuation_ = awaiting;
+                promise.tether_ = tether_of(awaiting);
+                return t_.h_;
+            }
+
+            // Delivers the finished task's value, or rethrows what it threw.
+            T await_resume() const {
+                return t_.h_.promise().take();
+            }
+        };
+
         // Adopts a fresh frame. Only get_return_object has one to hand over.
         explicit task(handle_type h) noexcept : h_(h) {
         }
@@ -322,11 +347,11 @@ namespace coro {
         // falls through to identity for a non-task. Neither can be written in
         // terms of the other without losing the property that matters to it.
         template <typename T>
-        struct task_value {
+        struct task_value final {
         };
 
         template <typename T>
-        struct task_value<task<T>> {
+        struct task_value<task<T>> final {
             using type = T;
         };
     } // namespace detail

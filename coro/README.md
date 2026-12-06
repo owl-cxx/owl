@@ -34,14 +34,14 @@ Link `owl::coro` (pulls `Threads`). `coro.h` is the umbrella and includes every 
 
 | Directory | Holds |
 |---|---|
-| *(root)* | `task.h`, `async_generator.h` — the types you make |
+| *(root)* | `task.h`, `async_generator.h` — the types you make; `tether.h` — destroying a chain that may be on another thread |
 | `concepts/` | what a type must do: `awaitable`, `scheduler`, `delayed_scheduler`, `io_reactor` |
 | `algo/` | combining awaitables: `when_all`, `when_any`, `wait_all`, `fmap`, `combine` |
 | `result/` | failure as data: `result`, `as_result`, `as_tuple` |
 | `run/` | into and out of coroutine-land: `sync_wait`, `schedule_on`, `resume_on` |
 | `executors/` | things that actually run work: `static_thread_pool`, `timer_scheduler` |
 | `io/` | `native_reactor`, `reactor_ref` |
-| `sync/` | `async_mutex` |
+| `sync/` | `async_mutex`, `waiter_queue` |
 
 ## Tasks
 
@@ -145,6 +145,8 @@ Both take any awaitable. The difference is what happens to the children.
 `when_all` waits for every child, so it can hold them the cheap way: an rvalue child is moved in, an lvalue child is borrowed, and a non-movable rvalue (`async_mutex::lock_operation`, `as_result` over a bare awaiter) is borrowed too -- that last kind has to be awaited in the expression that built the group. The group itself is not movable, but it can be named: `auto g = when_all(a(), b()); co_await g;` is fine, because `g` owns the tasks it was built from.
 
 `when_any` has no cancellation, so the losers keep running after the winner is reported -- a timer that lost fires anyway, a task on a pool runs to its end -- and their results are dropped. They live in a shared block that outlives the group and is freed by whichever finishes last. Two things follow: `when_any` owns every child (rvalues moved in, lvalues copied; a child that can be neither has to be wrapped in a task), and the executor a loser is parked on must outlive it, exactly like any other parked coroutine. An empty `when_any` range throws rather than waiting forever.
+
+If the coroutine awaiting a `when_any` is destroyed while it waits, no child ever resumes it. Under a [tether](#destroying-a-chain-that-hops) the children are destroyed with it; without one nobody knows where they are parked, and they run on as losers do.
 
 ```cpp
 #include <coro/algo/when_all.h>
@@ -255,9 +257,33 @@ coro::task<> hops(coro::timer_scheduler& timer) {
 | `static_thread_pool` | `scheduler`, `postable` |
 | `timer_scheduler` | `delayed_scheduler` (owns a private timer queue) |
 
+`resume_on` hops on the way out through an exception too, so a caller that catches continues where it was promised.
+
 The pool posts round-robin, one queue per worker, with no work stealing. Destroy a pool only when nothing outstanding refers to it.
 
 The same goes for the timer: destroy it only once nothing is parked on it. Whatever still is gets woken early by the destructor, and if it then sleeps on the timer again -- a periodic loop would -- that `co_await` throws `std::logic_error` instead of parking on a queue that is going away, which is how such a loop ends and the destructor returns.
+
+### Destroying a chain that hops
+
+Destroying a suspended task cancels it, and that is only legal while every frame of the chain is parked on the owner's thread. `coro::tether` lets the owner find out. The root adopts one, every task awaited beneath it inherits it, and the schedulers that move a frame say `leave()` and `arrive()`:
+
+```cpp
+coro::task<> root(coro::tether*& out) {
+    coro::tether leash;
+    out = &leash;
+    co_await leash.adopt();
+    co_await work();                      // may hop to a pool and back
+}
+
+if (leash->cut()) (void)t.release();      // part of it is away: let go, do not destroy
+// otherwise ~task destroys it, as always
+```
+
+A chain cut while away is destroyed by the last `arrive()`, in place of being resumed. `static_thread_pool`, `timer_scheduler` and `native_reactor` call `leave()`; the scheduler that brings the frame home must call `arrive()` (owl's `loop_scheduler` does).
+
+The tether follows the chain through everything that is part of it. An `async_generator` body shares its consumer's. Each child of a `when_all` or `when_any` gets a tether of its own joined to the awaiting chain's, so `cut()` can tell the children apart: one that is away is waited for, and one that is wholly at home is destroyed on the spot — parked on a socket or a timer, it would otherwise wake later and run on behind a chain that is never resumed.
+
+Groups add one rule, because the counts are kept on the home thread without locks: **a child that leaves the home thread comes back to it before it finishes**, and the group is awaited there. `resume_on` does that; so does everything owl ships. A child that finishes on a pool thread continues its parent there, and nothing on the home thread can learn of it without a race — a debug build asserts.
 
 ## I/O reactor
 
@@ -282,6 +308,7 @@ co_await reactor.sleep(20ms);   // timeout < 0 means forever
 - A descriptor the kernel refuses to register (closed, say) comes back as `wait_status::error`; it never parks
 - One waiter per descriptor per direction at a time. A read wait and a write wait on the same fd coexist; a second read wait on the same fd replaces the first in the kernel
 - On epoll, hangup is readiness (`ready`), as `EV_EOF` is on kqueue: the read returns EOF or the buffered tail, the write fails at once, neither blocks. Only `EPOLLERR` is `error`
+- A coroutine destroyed while it is parked takes its wait back first: nothing is left armed, and the descriptor turning ready or the timer firing afterwards finds nobody. Destroy it from the reactor's thread, or from another when the wait cannot be completing at that moment
 - Tear down only when nothing is parked: shutdown force-resumes stragglers with `wait_status::cancelled`, and a coroutine resumed that way must not touch the reactor again
 
 ### `reactor_ref`

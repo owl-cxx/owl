@@ -34,7 +34,7 @@ namespace coro {
         // loop is still unwinding. State inside the mutex would then be
         // read from both threads at once; state on this thread's stack,
         // reached only through this thread's pointer, cannot be.
-        struct mutex_drain {
+        struct mutex_drain final {
             const async_mutex* mutex;
             bool handoff_pending;
         };
@@ -47,7 +47,7 @@ namespace coro {
 
     // Tag for building an async_mutex_lock around a mutex that is
     // already held -- the guard adopts rather than acquires.
-    struct adopt_lock_t {
+    struct adopt_lock_t final {
         explicit adopt_lock_t() = default;
     };
 
@@ -56,7 +56,7 @@ namespace coro {
     // RAII guard over one held async_mutex. Destruction unlocks;
     // moving transfers the obligation (move-assignment first releases
     // any lock this guard still holds).
-    class async_mutex_lock {
+    class async_mutex_lock final {
     public:
         explicit async_mutex_lock(async_mutex& m, adopt_lock_t) noexcept;
 
@@ -80,7 +80,7 @@ namespace coro {
         async_mutex* mutex_;
     };
 
-    class async_mutex {
+    class async_mutex final {
     public:
         // One pending acquisition. Doubles as the awaiter for lock()
         // and as a node on the mutex's waiter lists -- hence
@@ -156,7 +156,7 @@ namespace coro {
         // The scoped_lock() flavour: identical acquisition, but
         // resuming hands back a guard that adopts the lock it just
         // won, so the release happens when the guard dies.
-        class scoped_lock_operation : public lock_operation {
+        class scoped_lock_operation final : public lock_operation {
         public:
             using lock_operation::lock_operation;
 

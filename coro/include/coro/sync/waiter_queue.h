@@ -67,6 +67,24 @@ namespace coro {
             return node;
         }
 
+        // Takes a node out from wherever it stands; false if it was not
+        // queued. For a waiter whose coroutine is destroyed while parked: a
+        // frame is the node's storage, so a node left behind is a pointer
+        // into freed memory the next pop hands out. A walk, because the
+        // links are single and this is the rare path.
+        bool erase(const Node* const node) noexcept {
+            Node* prev = nullptr;
+            for (Node* at = head_; at != nullptr; prev = at, at = at->*Link) {
+                if (at != node) continue;
+                (prev != nullptr ? prev->*Link : head_) = at->*Link;
+                if (tail_ == at) tail_ = prev;
+                at->*Link = nullptr;
+                --size_;
+                return true;
+            }
+            return false;
+        }
+
     private:
         Node* head_{};
         Node* tail_{};
@@ -85,6 +103,12 @@ namespace coro {
             node->h.resume();
             while (Node* const next = ready_.pop()) next->h.resume();
             draining_ = false;
+        }
+
+        // Forgets a node queued for resumption, for the same reason
+        // waiter_queue::erase exists. False if it was not queued here.
+        bool erase(const Node* const node) noexcept {
+            return ready_.erase(node);
         }
 
         // True while a resumption is in progress, for an assertion or for a

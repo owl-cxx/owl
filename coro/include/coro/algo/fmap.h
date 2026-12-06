@@ -29,12 +29,12 @@ namespace coro {
         // work); transform_value_t needs the underlying value type, so the
         // wrapper is stripped here.
         template <typename R>
-        struct unwrapped {
+        struct unwrapped final {
             using type = R;
         };
 
         template <typename R>
-        struct unwrapped<task<R>> {
+        struct unwrapped<task<R>> final {
             using type = R;
         };
     }
@@ -94,7 +94,7 @@ namespace coro {
     // applies t.func to gen. Holding func in a named object is what lets one
     // transform be piped through several values without being moved from.
     template <typename FUNC>
-    struct fmap_transform {
+    struct fmap_transform final {
         template <typename G> requires std::constructible_from<FUNC, G&&>
         explicit fmap_transform(G&& g) noexcept(std::is_nothrow_constructible_v<FUNC, G&&>) : func(std::forward<G>(g)) {
         }

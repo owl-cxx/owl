@@ -23,13 +23,15 @@
 #include <type_traits>
 #include <utility>
 
+#include "coro/tether.h"
+
 namespace coro {
     namespace detail {
         // The awaiter returned by yield_value and final_suspend: both
         // suspend the producer and resume the consumer by symmetric
         // transfer. init consumer_ to noop so a yield with nobody
         // registered resumes into no one rather than crashing.
-        struct resume_consumer {
+        struct resume_consumer final {
             std::coroutine_handle<> consumer;
 
             bool await_ready() const noexcept {
@@ -128,11 +130,11 @@ namespace coro {
     // The consumer-facing type. Hold it, call next() in a loop, and let
     // it go out of scope to tear the frame down.
     template <typename T>
-    class [[nodiscard]] async_generator {
+    class [[nodiscard]] async_generator final {
         static_assert(std::is_object_v<T>, "async_generator requires an object element type");
 
     public:
-        struct promise_type : detail::yields<T> {
+        struct promise_type final : detail::yields<T> {
             async_generator get_return_object() noexcept {
                 return async_generator{std::coroutine_handle<promise_type>::from_promise(*this)};
             }
@@ -157,6 +159,12 @@ namespace coro {
                 this->set_finished();
                 return detail::resume_consumer{this->consumer()};
             }
+
+            // The consumer's tether, refreshed on every pull: the body
+            // runs only while its consumer is parked on it, so the two
+            // are one chain, and a task the body awaits is counted with
+            // the consumer's. See tether.h.
+            tether* tether_ = nullptr;
         };
 
         using handle_type = std::coroutine_handle<promise_type>;
@@ -167,28 +175,7 @@ namespace coro {
         // yielded value, nullopt at end of stream, or the producer's
         // exception. Safe on an empty (default-constructed or moved
         // from) generator: it reports nullopt without suspending.
-        auto next() noexcept {
-            struct pull {
-                handle_type h;
-
-                bool await_ready() const noexcept {
-                    return !h || h.done();
-                }
-
-                // Registers this consumer, then transfers straight
-                // into the producer -- the caller's frame is parked
-                // until the producer yields, finishes, or throws.
-                std::coroutine_handle<> await_suspend(std::coroutine_handle<> consumer) const noexcept {
-                    h.promise().set_consumer(consumer);
-                    return h;
-                }
-
-                std::optional<T> await_resume() const {
-                    if (!h) return std::nullopt;
-                    return h.promise().take();
-                }
-            };
-
+        [[nodiscard]] auto next() noexcept {
             return pull{h_};
         }
 
@@ -226,6 +213,31 @@ namespace coro {
     private:
         explicit async_generator(handle_type h) noexcept : h_(h) {
         }
+
+        // A member rather than a local of next(): a local class cannot
+        // have the member template that sees the consumer's promise.
+        struct pull final {
+            handle_type h;
+
+            [[nodiscard]] bool await_ready() const noexcept {
+                return !h || h.done();
+            }
+
+            // Registers this consumer, then transfers straight into the
+            // producer -- the caller's frame is parked until the producer
+            // yields, finishes, or throws.
+            template <typename Promise>
+            std::coroutine_handle<> await_suspend(const std::coroutine_handle<Promise> consumer) const noexcept {
+                h.promise().set_consumer(consumer);
+                h.promise().tether_ = tether_of(consumer);
+                return h;
+            }
+
+            std::optional<T> await_resume() const {
+                if (!h) return std::nullopt;
+                return h.promise().take();
+            }
+        };
 
         handle_type h_{};
     };

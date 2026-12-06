@@ -46,7 +46,7 @@ namespace coro {
     // any awaitable, adding no frame of its own. Partial ordering gives a
     // task the overload above, which is the one that can flatten.
     template <typename Aw>
-    class [[nodiscard]] as_result_t : public detail::awaiter_adapter<Aw> {
+    class [[nodiscard]] as_result_t final : public detail::awaiter_adapter<Aw> {
     public:
         using Result = await_result_t<Aw>;
         using Expected = std::expected<Result, std::exception_ptr>;
@@ -82,7 +82,7 @@ namespace coro {
     // The pipe form's carrier. Stateless, so it costs nothing to pass
     // around; overload resolution against the task overload does the
     // dispatch.
-    struct as_result_transform {
+    struct as_result_transform final {
     };
 
     [[nodiscard]] inline auto as_result() noexcept -> as_result_transform {

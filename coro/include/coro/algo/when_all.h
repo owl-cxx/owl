@@ -13,6 +13,10 @@
 // also a range overload for a dynamic vector of a single awaitable type.
 //
 // join is a plain alias for when_all (same for the range form).
+//
+// Awaited by a tethered chain (tether.h), each child carries a tether of
+// its own joined to that one, so a child that hops to another thread is
+// counted, and cutting the chain destroys the children still at home.
 
 #include <array>
 #include <atomic>
@@ -26,6 +30,7 @@
 
 #include "coro/algo/detail/leaf.h"
 #include "coro/concepts/awaitable.h"
+#include "coro/tether.h"
 
 namespace coro {
     namespace detail {
@@ -40,7 +45,7 @@ namespace coro {
         // arrive at the same instant as each other and as the parent's own
         // check. acq_rel on every decrement is what lets the arrival that
         // reaches zero see every other child's slot as written.
-        struct all_state {
+        struct all_state final {
             std::coroutine_handle<> parent;
             std::atomic<std::size_t> remaining{0};
 
@@ -69,7 +74,7 @@ namespace coro {
     // child; on resume it either rethrows the first child's error or returns
     // all results as a tuple, in the order given.
     template <typename... Aws>
-    class [[nodiscard]] when_all_t {
+    class [[nodiscard]] when_all_t final {
     public:
         explicit when_all_t(Aws&&... awaitables)
             : when_all_t(std::index_sequence_for<Aws...>{}, std::forward<Aws>(awaitables)...) {
@@ -93,7 +98,16 @@ namespace coro {
 
         // Starts every child, then counts itself as an arrival; suspends until
         // the final child (or its own check) drives the remaining count to zero.
-        bool await_suspend(const std::coroutine_handle<> parent) {
+        //
+        // A template for the awaiting promise, which is where the chain's
+        // tether is read from.
+        template <typename Promise>
+        bool await_suspend(const std::coroutine_handle<Promise> parent) {
+            tether* const trunk = tether_of(parent);
+            for (auto& leaf : leaves_) leaf.attach(trunk);
+            link_.hold(trunk, this, [](void* const self) noexcept {
+                for (auto& leaf : static_cast<when_all_t*>(self)->leaves_) static_cast<void>(leaf.sever());
+            });
             state_.begin(parent, sizeof...(Aws));
             for (auto& leaf : leaves_) leaf.start();
             return state_.parent_waits();
@@ -102,6 +116,7 @@ namespace coro {
         // All children have finished: if any threw, rethrow the first error;
         // otherwise move each result out of its slot into the tuple.
         std::tuple<await_value_t<Aws>...> await_resume() {
+            link_.merged();
             std::exception_ptr first;
             std::apply([&](auto&... slot) {
                 ((first = first ? first : slot.error), ...);
@@ -132,6 +147,7 @@ namespace coro {
         detail::all_state state_;
         std::tuple<detail::slot<await_value_t<Aws>>...> slots_;
         std::array<detail::leaf<detail::all_state>, sizeof...(Aws)> leaves_;
+        tether::group link_;
     };
 
     // Run every awaitable concurrently; co_await yields a tuple of results
@@ -149,7 +165,7 @@ namespace coro {
     // element type has to be movable: there is no caller-side object left
     // to borrow from once the vector has been handed over.
     template <awaitable Aw>
-    class [[nodiscard]] when_all_range {
+    class [[nodiscard]] when_all_range final {
         static_assert(std::is_move_constructible_v<Aw>,
                       "when_all over a range moves each awaitable into its own driver; "
                       "a non-movable awaitable needs the variadic form, awaited in the expression that built it");
@@ -175,13 +191,20 @@ namespace coro {
             return leaves_.empty();
         }
 
-        bool await_suspend(const std::coroutine_handle<> parent) {
+        template <typename Promise>
+        bool await_suspend(const std::coroutine_handle<Promise> parent) {
+            tether* const trunk = tether_of(parent);
+            for (auto& leaf : leaves_) leaf.attach(trunk);
+            link_.hold(trunk, this, [](void* const self) noexcept {
+                for (auto& leaf : static_cast<when_all_range*>(self)->leaves_) static_cast<void>(leaf.sever());
+            });
             state_.begin(parent, leaves_.size());
             for (auto& leaf : leaves_) leaf.start();
             return state_.parent_waits();
         }
 
         std::vector<Value> await_resume() {
+            link_.merged();
             for (auto& slot : slots_) if (slot.error) std::rethrow_exception(slot.error);
 
             std::vector<Value> results;
@@ -194,6 +217,7 @@ namespace coro {
         detail::all_state state_;
         std::vector<detail::slot<Value>> slots_;
         std::vector<detail::leaf<detail::all_state>> leaves_;
+        tether::group link_;
     };
 
     // Range overload: when_all over a vector of one awaitable type.

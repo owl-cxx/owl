@@ -29,6 +29,16 @@
 // parked coroutine already has: the executor a loser is parked on must
 // outlive it.
 //
+// The other way a group ends is that the coroutine awaiting it is
+// destroyed first. Nothing is resumed then: the group withdraws as the
+// winner, so that a child finishing later finds nobody to continue. What
+// becomes of the children depends on whether the awaiting chain is
+// tethered (tether.h). Tethered, every frame is known to be on the home
+// thread when the chain is destroyed, and the children are destroyed with
+// it -- as they are, one by one, when a chain that is partly away is cut.
+// Untethered, nobody knows where they are parked, and they run on as
+// losers do.
+//
 // Because losers outlive the expression that built the group, when_any owns
 // every child outright -- an rvalue is moved in, an lvalue is copied. A child
 // that can be neither, such as async_mutex::lock_operation, does not compile
@@ -50,12 +60,18 @@
 
 #include "coro/algo/detail/leaf.h"
 #include "coro/concepts/awaitable.h"
+#include "coro/tether.h"
 
 namespace coro {
     namespace detail {
         // Sentinel for "no winner yet"; only meaningful as long as there are
         // still children running.
         inline constexpr std::size_t no_winner = static_cast<std::size_t>(-1);
+
+        // What the group itself takes the win as when the coroutine awaiting
+        // it is destroyed mid-wait: every child is then a loser, and none
+        // resumes a parent that is no longer there.
+        inline constexpr std::size_t abandoned = no_winner - 1;
 
         // The part of a when_any that outlives the awaitable: who won, who to
         // wake, and how many parties still hold the block. The derived block
@@ -114,6 +130,34 @@ namespace coro {
                 return pending.fetch_sub(1, std::memory_order_acq_rel) != 1;
             }
 
+            // The awaiting coroutine was resumed: the children still running
+            // are losers now, and answer to nobody.
+            template <typename Leaves>
+            static void let_go(Leaves& leaves) noexcept {
+                for (auto& leaf : leaves) leaf.orphan();
+            }
+
+            // The awaiting coroutine was destroyed while it waited. Each
+            // child destroyed here was a holder, and lets go with it; the
+            // awaitable's own hold keeps the block alive meanwhile.
+            template <typename Leaves>
+            void abandon(Leaves& leaves, const bool tethered) noexcept {
+                std::size_t expected = no_winner;
+                winner.compare_exchange_strong(expected, abandoned, std::memory_order_acq_rel);
+                if (!tethered) return;
+                for (auto& leaf : leaves) {
+                    if (leaf.cancel()) release();
+                }
+            }
+
+            // The awaiting chain was cut with part of it away.
+            template <typename Leaves>
+            void sever(Leaves& leaves) noexcept {
+                for (auto& leaf : leaves) {
+                    if (leaf.sever()) release();
+                }
+            }
+
             // One holder lets go; the last one frees the block.
             void release() noexcept {
                 if (holders.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
@@ -165,7 +209,7 @@ namespace coro {
     // child until one wins; on resume it reports the winner as a variant
     // (rethrowing its error if it threw).
     template <typename... Aws>
-    class [[nodiscard]] when_any_t {
+    class [[nodiscard]] when_any_t final {
         static_assert(sizeof...(Aws) > 0, "when_any needs at least one awaitable to wait for");
         static_assert((std::constructible_from<std::remove_cvref_t<Aws>, Aws&&> && ...),
                       "when_any owns its children, because a loser outlives the group: pass an rvalue to "
@@ -191,20 +235,37 @@ namespace coro {
         when_any_t& operator=(when_any_t&&) = delete;
 
         // Lets go of the block; the losers still running keep it alive.
+        // Destroyed between suspending and resuming, it is the awaiting
+        // coroutine that went, and the group goes with it.
         ~when_any_t() {
-            if (block_) block_->release();
+            if (block_ == nullptr) return;
+            if (waiting_) block_->abandon(block_->leaves, link_.tethered());
+            block_->release();
         }
 
         [[nodiscard]] bool await_ready() const noexcept {
             return false;
         }
 
-        bool await_suspend(const std::coroutine_handle<> parent) {
+        // A template for the awaiting promise, which is where the chain's
+        // tether is read from.
+        template <typename Promise>
+        bool await_suspend(const std::coroutine_handle<Promise> parent) {
+            tether* const trunk = tether_of(parent);
+            for (auto& leaf : block_->leaves) leaf.attach(trunk);
+            link_.hold(trunk, this, [](void* const self) noexcept {
+                auto* const block = static_cast<when_any_t*>(self)->block_;
+                block->sever(block->leaves);
+            });
+            waiting_ = true;
             return block_->start(parent, block_->leaves);
         }
 
         // Reports the winner as a variant; rethrows its error if it threw.
         Variant await_resume() {
+            waiting_ = false;
+            block::let_go(block_->leaves);
+            link_.merged();
             return winner(std::index_sequence_for<Aws...>{});
         }
 
@@ -229,6 +290,8 @@ namespace coro {
         }
 
         block* block_;
+        tether::group link_;
+        bool waiting_ = false;
     };
 
     // Run every awaitable concurrently; co_await yields a variant holding the
@@ -243,7 +306,7 @@ namespace coro {
     // Range form of when_any for a dynamic vector of a single awaitable type;
     // co_await yields a {index, value} pair naming the winner.
     template <awaitable Aw>
-    class [[nodiscard]] when_any_range {
+    class [[nodiscard]] when_any_range final {
         static_assert(std::is_move_constructible_v<Aw>,
                       "when_any over a range moves each awaitable into its own driver; "
                       "a non-movable awaitable has to be wrapped in a task first");
@@ -266,20 +329,33 @@ namespace coro {
         when_any_range& operator=(when_any_range&&) = delete;
 
         ~when_any_range() {
-            if (block_) block_->release();
+            if (block_ == nullptr) return;
+            if (waiting_) block_->abandon(block_->leaves, link_.tethered());
+            block_->release();
         }
 
         [[nodiscard]] bool await_ready() const noexcept {
             return false;
         }
 
-        bool await_suspend(const std::coroutine_handle<> parent) {
+        template <typename Promise>
+        bool await_suspend(const std::coroutine_handle<Promise> parent) {
+            tether* const trunk = tether_of(parent);
+            for (auto& leaf : block_->leaves) leaf.attach(trunk);
+            link_.hold(trunk, this, [](void* const self) noexcept {
+                auto* const block = static_cast<when_any_range*>(self)->block_;
+                block->sever(block->leaves);
+            });
+            waiting_ = true;
             return block_->start(parent, block_->leaves);
         }
 
         // Returns the winner as a {index, value} pair; rethrows its error if
         // the winning awaitable threw.
         std::pair<std::size_t, Value> await_resume() {
+            waiting_ = false;
+            block::let_go(block_->leaves);
+            link_.merged();
             const std::size_t won = block_->winner.load(std::memory_order_acquire);
             auto& slot = block_->slots[won];
             if (slot.error) std::rethrow_exception(slot.error);
@@ -290,6 +366,8 @@ namespace coro {
         using block = detail::any_range_block<Aw>;
 
         block* block_ = nullptr;
+        tether::group link_;
+        bool waiting_ = false;
     };
 
     // Range overload: when_any over a vector of one awaitable type.

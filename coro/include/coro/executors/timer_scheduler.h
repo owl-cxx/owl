@@ -10,6 +10,7 @@
 
 #include "coro/executors/detail/timed_wait_queue.h"
 #include "coro/concepts/delayed_scheduler.h"
+#include "coro/tether.h"
 
 namespace coro {
     // Self-contained: constructing one starts its timer thread,
@@ -22,7 +23,7 @@ namespace coro {
     // the co_await throws std::logic_error rather than parking on a
     // queue that is going away -- the way a periodic loop parked here
     // gets to end.
-    class timer_scheduler {
+    class timer_scheduler final {
     public:
         using clock = detail::timed_wait_queue::clock;
 
@@ -35,46 +36,39 @@ namespace coro {
         // the resuming -- so this is a genuine hop to that thread,
         // never an inline resume.
         auto schedule() noexcept {
-            struct awaiter {
-                detail::timed_wait_queue* timers;
-
-                bool await_ready() const noexcept {
-                    return false;
-                }
-
-                void await_suspend(const std::coroutine_handle<> continuation) const {
-                    timers->enqueue(clock::now(), continuation);
-                }
-
-                void await_resume() const noexcept {
-                }
-            };
-            return awaiter{.timers = &timers_};
+            return awaiter{.timers = &timers_, .delay = clock::duration::zero(), .always = true};
         }
 
         // Parks until the delay has elapsed, then resumes on the timer
         // thread. A non-positive delay never suspends: await_ready is
         // true and the coroutine runs on exactly where it is.
         auto schedule_after(const clock::duration delay) noexcept {
-            struct awaiter {
-                detail::timed_wait_queue* timers;
-                clock::duration delay;
-
-                bool await_ready() const noexcept {
-                    return delay <= clock::duration::zero();
-                }
-
-                void await_suspend(const std::coroutine_handle<> continuation) const {
-                    timers->enqueue(clock::now() + delay, continuation);
-                }
-
-                void await_resume() const noexcept {
-                }
-            };
-            return awaiter{.timers = &timers_, .delay = delay};
+            return awaiter{.timers = &timers_, .delay = delay, .always = false};
         }
 
     private:
+        // One awaiter for both: schedule() is a zero delay that suspends
+        // anyway. A member rather than a local class, for the member
+        // template that lets a tethered chain say it is leaving.
+        struct awaiter final {
+            detail::timed_wait_queue* timers;
+            clock::duration delay;
+            bool always;
+
+            bool await_ready() const noexcept {
+                return !always && delay <= clock::duration::zero();
+            }
+
+            template <typename Promise>
+            void await_suspend(const std::coroutine_handle<Promise> continuation) const {
+                leave(continuation);
+                timers->enqueue(clock::now() + delay, continuation);
+            }
+
+            void await_resume() const noexcept {
+            }
+        };
+
         // The queue's thread resumes parked coroutines inline -- no
         // reposting, no indirection -- so a coroutine sleeping here
         // *runs* on the timer thread once its deadline passes.

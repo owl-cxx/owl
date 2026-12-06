@@ -37,6 +37,7 @@ target_sources(coro INTERFACE
         FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/include/coro/coro.h"
         include/coro/task.h
+        include/coro/tether.h
         include/coro/async_generator.h
         include/coro/concepts/awaitable.h
         include/coro/concepts/scheduler.h
@@ -116,6 +117,7 @@ if (BUILD_TESTING)
     coro_add_test(test_task)
     coro_add_test(test_async_generator)
     coro_add_test(test_umbrella)
+    coro_add_test(test_tether)
 
     coro_add_test(concepts/test_awaitable)
 

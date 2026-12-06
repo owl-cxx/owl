@@ -11,6 +11,14 @@
 // thread -- with a wait_status. Nothing polls, nothing spins: the
 // reactor thread sleeps in kevent/epoll_wait until the kernel speaks.
 //
+// A coroutine destroyed while it is parked here takes its request back
+// first (see park): nothing is left armed for the reactor thread to
+// resume. That makes destruction safe from the reactor's own thread, and
+// from any other as long as the request is not completing at that very
+// moment -- which only the caller can know, and which a tethered chain
+// (coro/tether.h) is told about: parking here from another thread counts
+// as leaving it.
+//
 // Tear down only when nothing is parked. Destruction does resume
 // stragglers with wait_status::cancelled as a last resort, but a
 // coroutine resumed that way must not touch the reactor again.
@@ -21,6 +29,7 @@
 // read wait and a write wait on the same fd are fine, and each
 // completes without disturbing the other.
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <coroutine>
@@ -47,18 +56,24 @@
 #endif
 
 #include "coro/concepts/io_reactor.h"
+#include "coro/tether.h"
 
 namespace coro {
-    class native_reactor {
+    class native_reactor final {
         // Everything one wait() or sleep() needs to be armed, matched
         // with its event, completed, and torn down again. A pointer to
         // this struct is handed to the kernel as the event's identity
         // (kqueue udata / epoll data.ptr), so it must stay valid while
         // the request is parked -- and it does: it lives in the
-        // awaiting coroutine's frame, which cannot run, and therefore
-        // cannot die, before completion resumes it.
-        struct request {
+        // awaiting coroutine's frame, which cannot run before completion
+        // resumes it, and which withdraws the request if it is destroyed
+        // instead.
+        struct request final {
             std::coroutine_handle<> continuation{};
+            // The awaiting chain's tether, when the wait was begun from a
+            // thread other than the reactor's and so took the frame off
+            // it: asked before resuming if this thread is the chain's home.
+            tether* leash = nullptr;
             wait_status status = wait_status::error;
             int fd = -1;
             interest want = interest::read;
@@ -83,7 +98,7 @@ namespace coro {
         // The guts: kernel queue, reactor thread, and the bookkeeping
         // between them. Behind a unique_ptr so native_reactor itself
         // stays movable while the thread's `this` never relocates.
-        struct impl {
+        struct impl final {
 #if CORO_REACTOR_KQUEUE
             int kq = -1;
 #elif CORO_REACTOR_EPOLL
@@ -202,6 +217,31 @@ namespace coro {
                 wake();
             }
 
+            // Takes back a request whose coroutine is being destroyed.
+            // Out of every queue first, so that nothing names it again;
+            // then whatever it had armed. The lock covers the disarm
+            // because it covers the arming in run(): without that, a
+            // request withdrawn from another thread could be freed while
+            // run() was still registering it.
+            void withdraw(request* req) {
+                const std::lock_guard lock(mutex);
+                std::erase(cancels, req);
+                if (std::erase(pending, req) != 0) return;
+                if (inflight.erase(req) != 0) disarm(req);
+            }
+
+            [[nodiscard]] bool on_thread() const noexcept {
+                return std::this_thread::get_id() == thread.get_id();
+            }
+
+            // Every resumption goes through here. A chain whose home is
+            // this thread is arriving, and one whose owner cut it loose
+            // meanwhile is not resumed.
+            static void resume(const std::coroutine_handle<> continuation, tether* const leash) {
+                if (leash != nullptr && leash->at_home() && !leash->arrive()) return;
+                continuation.resume();
+            }
+
             // Exactly-once completion: only the first caller for a
             // request gets past the inflight check (an fd event and its
             // timer can both fire in a race; one completion must win).
@@ -220,9 +260,7 @@ namespace coro {
                 }
                 disarm(req);
                 req->status = status;
-                const std::coroutine_handle<> continuation = req->continuation;
-                req->continuation = {};
-                continuation.resume();
+                resume(req->continuation, req->leash);
             }
 
 #if CORO_REACTOR_KQUEUE
@@ -373,6 +411,7 @@ namespace coro {
                     // carried out as a local; the branch below runs
                     // unlocked.
                     std::vector<request*> asked;
+                    std::vector<request*> refused;
                     bool stop = false;
                     {
                         const std::lock_guard lock(mutex);
@@ -382,8 +421,15 @@ namespace coro {
                             cancel.insert(cancel.end(), inflight.begin(), inflight.end());
                             inflight.clear();
                         } else {
+                            // Armed under the lock, so that a request
+                            // is never half-registered where withdraw()
+                            // can see it. A refused one is only noted:
+                            // complete() takes the lock itself.
                             batch.swap(pending);
-                            for (request* req : batch) inflight.insert(req);
+                            for (request* req : batch) {
+                                inflight.insert(req);
+                                if (!arm(req)) refused.push_back(req);
+                            }
                             // Already chosen by cancel(); the pointers are
                             // only compared and erased below, never
                             // dereferenced before complete() has won the
@@ -398,16 +444,14 @@ namespace coro {
                         for (request* req : cancel) {
                             disarm(req);
                             req->status = wait_status::cancelled;
-                            req->continuation.resume();
+                            resume(req->continuation, req->leash);
                         }
                         return;
                     }
                     // A refused registration completes right here, on
                     // the reactor thread, the same way a fired event
                     // would: the coroutine learns of it as data.
-                    for (request* req : batch) {
-                        if (!arm(req)) complete(req, wait_status::error);
-                    }
+                    for (request* const req : refused) complete(req, wait_status::error);
                     // After arming, never before: a request cancelled in
                     // the same pass that armed it must be armed first, or
                     // complete() resumes it -- freeing its frame, and with
@@ -465,21 +509,36 @@ namespace coro {
         // request lives inside the awaiting coroutine's frame -- no
         // allocation -- and the coroutine stays parked until the
         // reactor thread resumes it.
-        struct park {
+        //
+        // parked is true exactly while the request is the reactor's. A
+        // park destroyed in that state belongs to a coroutine destroyed
+        // mid-wait, and takes the request back before its memory goes.
+        struct park final {
             impl* owner = nullptr;
             request req{};
+            bool parked = false;
 
             bool await_ready() const noexcept {
                 return false;
             }
 
-            void await_suspend(const std::coroutine_handle<> continuation) {
+            // From any thread but the reactor's own, the frame is being
+            // handed to another thread, and a tethered chain is told.
+            template <typename Promise>
+            void await_suspend(const std::coroutine_handle<Promise> continuation) {
                 req.continuation = continuation;
+                if (!owner->on_thread()) req.leash = leave(continuation);
+                parked = true;
                 owner->submit(&req);
             }
 
-            [[nodiscard]] wait_status await_resume() const noexcept {
+            [[nodiscard]] wait_status await_resume() noexcept {
+                parked = false;
                 return req.status;
+            }
+
+            ~park() {
+                if (parked) owner->withdraw(&req);
             }
         };
 

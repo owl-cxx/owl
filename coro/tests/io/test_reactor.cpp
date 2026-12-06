@@ -240,3 +240,30 @@ TEST(Reactor, CancelOfAnIdleDescriptorIsANoOp) {
               }()),
               coro::wait_status::ready);
 }
+
+// Destroying the coroutine is how a wait is abandoned. The request lives in
+// its frame, so it has to be out of the reactor before the frame goes: the
+// descriptor turning ready afterwards, or the timer firing, must find nobody.
+TEST(Reactor, AWaitDestroyedWhileParkedIsWithdrawn) {
+    const pipe_pair p;
+    coro::native_reactor reactor;
+    {
+        auto t = wait_on(reactor, p.read_end(), coro::interest::read, 30ms);
+        t.start();
+        std::this_thread::sleep_for(10ms);
+    }
+    p.write_byte();
+    std::this_thread::sleep_for(60ms);
+    EXPECT_EQ(coro::sync_wait(wait_on(reactor, p.read_end(), coro::interest::read, 1s)), coro::wait_status::ready);
+}
+
+TEST(Reactor, AWaitDestroyedBeforeTheReactorArmedItIsWithdrawn) {
+    const pipe_pair p;
+    coro::native_reactor reactor;
+    for (int i = 0; i < 200; ++i) {
+        auto t = wait_on(reactor, p.read_end(), coro::interest::read, 1ms);
+        t.start();
+    }
+    std::this_thread::sleep_for(20ms);
+    EXPECT_EQ(coro::sync_wait(wait_on(reactor, p.read_end(), coro::interest::read, 20ms)), coro::wait_status::timeout);
+}

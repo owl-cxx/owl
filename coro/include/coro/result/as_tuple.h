@@ -22,7 +22,7 @@ namespace coro {
     // A void child yields a one-element tuple, since there is no value
     // to report either way.
     template <typename Aw>
-    class [[nodiscard]] as_tuple_t : public detail::awaiter_adapter<Aw> {
+    class [[nodiscard]] as_tuple_t final : public detail::awaiter_adapter<Aw> {
     public:
         using Result = await_result_t<Aw>;
         using Tuple = std::conditional_t<

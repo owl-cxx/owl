@@ -22,7 +22,7 @@ namespace coro {
     // actively misleading beside a real alternative. Two void_values in one variant
     // are still distinguishable -- variant indices are positional -- so
     // when_any(sleep(1s), sleep(2s)) can still say which fired.
-    struct void_value {
+    struct void_value final {
         bool operator==(const void_value&) const noexcept = default;
     };
 

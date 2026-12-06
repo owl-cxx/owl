@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <coroutine>
 #include <cstddef>
+#include <cstdio>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -24,9 +25,10 @@
 #endif
 
 #include "coro/concepts/scheduler.h"
+#include "coro/tether.h"
 
 namespace coro {
-    class static_thread_pool {
+    class static_thread_pool final {
     public:
         // Spawns thread_count workers (at least one, even if asked for
         // zero). The pool is never idle-shut: workers live until the
@@ -82,21 +84,7 @@ namespace coro {
         // worker resumes the coroutine -- so co_await pool.schedule()
         // is a genuine hop onto a pool thread, never an inline resume.
         auto schedule() noexcept {
-            struct awaiter {
-                static_thread_pool* pool;
-
-                bool await_ready() const noexcept {
-                    return false;
-                }
-
-                void await_suspend(std::coroutine_handle<> continuation) {
-                    pool->post(continuation);
-                }
-
-                void await_resume() const noexcept {
-                }
-            };
-            return awaiter{this};
+            return schedule_awaiter{this};
         }
 
         // Delivers a continuation round-robin to the next worker's
@@ -112,9 +100,28 @@ namespace coro {
         }
 
     private:
+        struct schedule_awaiter final {
+            static_thread_pool* pool;
+
+            bool await_ready() const noexcept {
+                return false;
+            }
+
+            // A template for the tether: a chain that has one is told it
+            // is leaving before the pool can touch it.
+            template <typename Promise>
+            void await_suspend(const std::coroutine_handle<Promise> continuation) const {
+                leave(continuation);
+                pool->post(continuation);
+            }
+
+            void await_resume() const noexcept {
+            }
+        };
+
         // Per-worker state. Separate mutex/queue per slot is what keeps
         // posting cheap; nothing is shared across workers.
-        struct slot {
+        struct slot final {
             std::mutex mutex;
             std::condition_variable wakeup;
             std::deque<std::coroutine_handle<>> queue;

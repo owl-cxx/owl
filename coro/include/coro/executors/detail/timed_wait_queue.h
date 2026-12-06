@@ -24,7 +24,7 @@
 
 namespace coro::detail {
 
-    class timed_wait_queue {
+    class timed_wait_queue final {
     public:
         using clock = std::chrono::steady_clock;
         using time_point = clock::time_point;
@@ -90,14 +90,14 @@ namespace coro::detail {
         }
 
     private:
-        struct entry {
+        struct entry final {
             time_point deadline;
             std::coroutine_handle<> continuation;
         };
 
         // Priority_queue is a max-heap; this comparator inverts it into
         // earliest-deadline-first.
-        struct later_first {
+        struct later_first final {
             bool operator()(const entry& a, const entry& b) const noexcept {
                 return a.deadline > b.deadline;
             }

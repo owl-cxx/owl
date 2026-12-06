@@ -21,7 +21,7 @@
 namespace coro {
     namespace detail {
         // The blocking half: a boolean behind a mutex/condvar pair.
-        struct sync_event {
+        struct sync_event final {
             std::mutex mutex;
             std::condition_variable signal;
             bool completed = false;
@@ -53,9 +53,9 @@ namespace coro {
         // the task runs on whatever thread starts the driver, and its
         // promise remembers the event to fire when the body finishes.
         template <typename T>
-        class sync_wait_task {
+        class sync_wait_task final {
         public:
-            struct promise_type : detail::returns<T> {
+            struct promise_type final : detail::returns<T> {
                 // The task<T>& parameter is how the promise sees the
                 // coroutine's arguments; only the event is kept.
                 promise_type(sync_event& ev, task<T>&) noexcept : event(&ev) {
@@ -81,7 +81,7 @@ namespace coro {
                 // Fires the event instead of resuming anyone: nobody is
                 // waiting in coroutine-land -- the waiting is done by a
                 // blocked thread.
-                struct done_awaiter {
+                struct done_awaiter final {
                     bool await_ready() const noexcept {
                         return false;
                     }
@@ -129,7 +129,7 @@ namespace coro {
             // throws.
             T join() {
                 handle_.promise().event->wait_until_done();
-                struct releaser {
+                struct releaser final {
                     handle_type& handle;
 
                     ~releaser() {
