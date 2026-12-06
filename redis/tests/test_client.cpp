@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -31,6 +32,12 @@ namespace {
 
     coro::task<result> run(const redis::client& c, const std::vector<std::string_view> argv) {
         co_return co_await c.try_command(argv);
+    }
+
+    // Started by hand and left to finish on the reactor, so a test can
+    // destroy one mid-flight and still see how the others end.
+    coro::task<> into(const redis::client& c, const std::vector<std::string_view> argv, std::optional<result>& out) {
+        out.emplace(co_await c.try_command(argv));
     }
 
     std::string status(const result& r) {
@@ -244,4 +251,115 @@ TEST(Client, RefusedConnectionIsConnect) {
         EXPECT_FALSE(c.connected());
         EXPECT_EQ(c.in_flight(), 0u);
     }());
+}
+
+// A caller destroyed while it waits behind the head -- its request was
+// disposed -- has a command on the wire. Its reply is skipped by the
+// waiter behind it, and nobody else notices.
+TEST(Client, AWaiterDestroyedMidFlightHasItsReplySkipped) {
+    fake_server srv{{script{
+        expect{hello}, send_bytes{hello_ok}, expect{ping}, send_bytes{pong},
+        expect{cmd({"GET", "a"})}, send_bytes{"$1\r\n1\r\n"},
+        expect{cmd({"GET", "b"}) + cmd({"GET", "c"})}, send_bytes{"$1\r\n2\r\n$1\r\n3\r\n"},
+        expect_eof{}}}};
+    fixture fx;
+    redis::client c{{.port = srv.port()}, fx.io};
+    coro::sync_wait([&]() -> coro::task<> {
+        (void)co_await run(c, {"PING"});
+        std::optional<result> ra, rb, rc;
+        auto a = into(c, {"GET", "a"}, ra);
+        auto b = into(c, {"GET", "b"}, rb);
+        auto cc = into(c, {"GET", "c"}, rc);
+        a.start();
+        b.start();
+        cc.start();
+        EXPECT_EQ(c.in_flight(), 3u);
+
+        b = {};
+        EXPECT_EQ(c.in_flight(), 2u);
+        while (!rc) co_await fx.hop();
+        EXPECT_EQ(status(*ra), "1");
+        EXPECT_FALSE(rb);
+        EXPECT_EQ(status(*rc), "3");
+        EXPECT_TRUE(c.connected());
+        EXPECT_EQ(c.in_flight(), 0u);
+    }());
+    c.close();
+    srv.join();
+}
+
+// The same with nobody queued behind: the reply is owed by the client, and
+// the next command to arrive skips it.
+TEST(Client, ALastWaiterDestroyedMidFlightIsSkippedByTheNextCommand) {
+    fake_server srv{{script{
+        expect{hello}, send_bytes{hello_ok}, expect{ping}, send_bytes{pong},
+        expect{cmd({"GET", "a"})}, send_bytes{"$1\r\n1\r\n"},
+        expect{cmd({"GET", "b"}) + cmd({"GET", "c"})}, send_bytes{"$1\r\n2\r\n$1\r\n3\r\n"},
+        expect_eof{}}}};
+    fixture fx;
+    redis::client c{{.port = srv.port()}, fx.io};
+    coro::sync_wait([&]() -> coro::task<> {
+        (void)co_await run(c, {"PING"});
+        std::optional<result> ra, rb;
+        auto a = into(c, {"GET", "a"}, ra);
+        auto b = into(c, {"GET", "b"}, rb);
+        a.start();
+        b.start();
+        b = {};
+        while (!ra) co_await fx.hop();
+        EXPECT_EQ(status(*ra), "1");
+
+        const auto r = co_await run(c, {"GET", "c"});
+        EXPECT_EQ(status(r), "3");
+        EXPECT_TRUE(c.connected());
+    }());
+    c.close();
+    srv.join();
+}
+
+// A caller destroyed while it waits for someone else's connect must leave
+// the connect queue, or the opener wakes a frame that is gone.
+TEST(Client, AWaiterDestroyedWhileParkedOnConnectIsForgotten) {
+    fake_server srv{{script{expect{hello}, sleep_for{50ms}, send_bytes{hello_ok}, expect{ping}, send_bytes{pong}, expect_eof{}}}};
+    fixture fx;
+    redis::client c{{.port = srv.port()}, fx.io};
+    coro::sync_wait([&]() -> coro::task<> {
+        co_await fx.hop();
+        std::optional<result> ra, rb;
+        auto a = into(c, {"PING"}, ra);
+        auto b = into(c, {"PING"}, rb);
+        a.start();
+        b.start();
+        b = {};
+        while (!ra) co_await fx.hop();
+        EXPECT_EQ(status(*ra), "PONG");
+        EXPECT_FALSE(rb);
+    }());
+    c.close();
+    srv.join();
+}
+
+// The opener itself destroyed mid-connect: its half-open connection goes
+// with it, and the caller parked behind it opens one of its own.
+TEST(Client, AnOpenerDestroyedMidConnectHandsTheConnectOn) {
+    fake_server srv{{script{expect{hello}, expect_eof{}},
+                     script{expect{hello}, send_bytes{hello_ok}, expect{ping}, send_bytes{pong}, expect_eof{}}}};
+    fixture fx;
+    redis::client c{{.port = srv.port()}, fx.io};
+    coro::sync_wait([&]() -> coro::task<> {
+        co_await fx.hop();
+        std::optional<result> ra, rb;
+        auto a = into(c, {"PING"}, ra);
+        auto b = into(c, {"PING"}, rb);
+        a.start();
+        b.start();
+        (void)co_await fx.reactor.sleep(20ms);
+        a = {};
+        while (!rb) co_await fx.hop();
+        EXPECT_FALSE(ra);
+        EXPECT_EQ(status(*rb), "PONG");
+        EXPECT_TRUE(c.connected());
+    }());
+    c.close();
+    srv.join();
 }

@@ -156,6 +156,10 @@ replies are matched in order, so concurrent handlers are pipelined without
 asking. A push that arrives on it is dropped. A failure drops the connection
 and fails every command in flight (the one that timed out with `timeout`,
 the others with `connection`); the next command reconnects, with no backoff.
+A command whose coroutine is destroyed while it waits (the request it served
+was cancelled) is already on the wire: its reply is read and discarded by
+whoever is next, so the others are not failed and no reply is delivered to
+the wrong caller.
 `close()` refuses new commands and lets in-flight ones finish. The reactor
 must outlive the client, and a client must outlive its commands.
 

@@ -26,6 +26,14 @@
 // that retries reopens, with no backoff. A push on this connection is
 // dropped: nothing here subscribes.
 //
+// A caller can be destroyed while it waits -- the request it serves was
+// disposed -- and its command is already on the wire. Dropping the
+// connection would fail every other caller for one client hanging up, so
+// the reply is skipped instead: the deserter's place in the FIFO passes to
+// the waiter behind it as a count of replies to discard before its own,
+// or to the client when nobody is behind. Nothing is allocated and the
+// stream stays in step.
+//
 // close() refuses new commands with closed, fails callers parked on the
 // connect queue, and lets in-flight commands finish -- sql's rule for a
 // leased connection. Destroying a client with commands in flight is a
@@ -85,16 +93,23 @@ namespace redis {
 
             const coro::deadline deadline{cfg_.command_timeout};
             waiter w{};
+            w.skip = std::exchange(orphans_, 0);
             replies_.push(&w);
+            queued_reply queued{this, &w};
             if (replies_.front() != &w) {
                 co_await park{&w};
-                if (w.failure) co_return std::unexpected(std::move(*w.failure));
+                if (w.failure) {
+                    queued.settled = true;
+                    co_return std::unexpected(std::move(*w.failure));
+                }
             }
 
-            // Head: the next reply on the wire is ours.
-            auto r = co_await read_head(deadline);
+            // Head: the next reply on the wire is ours, after any a
+            // deserter left ahead of it.
+            auto r = co_await read_head(deadline, w);
             [[maybe_unused]] waiter* const popped = replies_.pop();
             assert(popped == &w);
+            queued.settled = true;
             if (!r && r.error().kind() != error_kind::command) co_return std::unexpected(fail_rest(std::move(r.error())));
             pass_baton();
             co_return std::move(r);
@@ -104,7 +119,7 @@ namespace redis {
             if (closed_) return;
             closed_ = true;
             wake_connects();
-            if (replies_.empty()) conn_.reset();
+            if (replies_.empty()) drop();
         }
 
         [[nodiscard]] bool connected() const noexcept {
@@ -263,6 +278,75 @@ namespace redis {
             waiter* ready_next{};
             std::coroutine_handle<> h{};
             std::optional<error> failure{};
+            // Replies ahead of this waiter's own that belong to nobody.
+            std::size_t skip = 0;
+        };
+
+        // Between push and pop a waiter is in replies_, and its frame can
+        // be destroyed at either suspension in between.
+        struct queued_reply final {
+            const client* self;
+            waiter* w;
+            bool settled = false;
+
+            ~queued_reply() {
+                if (!settled) self->desert(w);
+            }
+        };
+
+        // The same, for the connect queue: nothing is on the wire yet, so
+        // leaving the queues is all there is to do.
+        struct connect_park final {
+            const client* self;
+            waiter* w;
+            bool waiting = false;
+
+            [[nodiscard]] bool await_ready() const noexcept {
+                return false;
+            }
+
+            void await_suspend(const std::coroutine_handle<> h) noexcept {
+                w->h = h;
+                self->connects_.push(w);
+                waiting = true;
+            }
+
+            void await_resume() noexcept {
+                waiting = false;
+            }
+
+            ~connect_park() {
+                if (!waiting) return;
+                self->connects_.erase(w);
+                self->drain_.erase(w);
+            }
+        };
+
+        // opening_ says someone is connecting. Scoped, because that
+        // someone can be destroyed mid-connect: a flag left set would park
+        // every later command on the connect queue for good. The waiters
+        // are woken on that path so one of them becomes the opener.
+        struct opening final {
+            const client* self;
+            bool held = true;
+
+            explicit opening(const client* const owner) noexcept : self(owner) {
+                self->opening_ = true;
+            }
+
+            opening(const opening&) = delete;
+            opening& operator=(const opening&) = delete;
+
+            void release() noexcept {
+                held = false;
+                self->opening_ = false;
+            }
+
+            ~opening() {
+                if (!held) return;
+                self->opening_ = false;
+                self->wake_connects();
+            }
         };
 
         struct park final {
@@ -289,19 +373,18 @@ namespace redis {
                     // its wait ends. Nothing here may close an fd someone is
                     // parked on.
                     if (!replies_.empty()) co_return std::unexpected(error{error_kind::connection, "connection is broken"});
-                    conn_.reset();
+                    drop();
                 }
                 if (opening_) {
                     waiter w{};
-                    connects_.push(&w);
-                    co_await park{&w};
+                    co_await connect_park{this, &w};
                     // Woken because the connection opened, the open failed,
                     // or the client closed; the top of the loop tells which.
                     continue;
                 }
-                opening_ = true;
+                opening connecting{this};
                 auto opened = co_await connection::open(cfg_, io_);
-                opening_ = false;
+                connecting.release();
                 if (closed_) {
                     wake_connects();
                     co_return std::unexpected(closed_error());
@@ -321,21 +404,53 @@ namespace redis {
             while (waiter* const w = connects_.pop()) drain_.resume(w);
         }
 
-        // Flush whatever append() left, then one reply; pushes are skipped.
+        // Flush whatever append() left, then one reply; pushes are skipped,
+        // and so are the replies deserters left ahead of this one. The
+        // count lives in the waiter, not here, so a head destroyed partway
+        // through passes on exactly what is still owed. An error reply is
+        // a reply like any other for counting.
         [[nodiscard]] coro::task<std::expected<reply, error>>
-        read_head(const coro::deadline deadline) const {
+        read_head(const coro::deadline deadline, waiter& w) const {
             for (;;) {
                 if (auto f = co_await conn_->flush(deadline.remaining()); !f) co_return std::unexpected(std::move(f.error()));
                 auto r = co_await conn_->read(deadline.remaining());
+                if (!r && r.error().kind() != error_kind::command) co_return std::move(r);
                 if (r && r->type() == reply_type::push) continue;
+                if (w.skip != 0) {
+                    --w.skip;
+                    continue;
+                }
                 co_return std::move(r);
             }
+        }
+
+        // A waiter whose frame is being destroyed. Out of both queues
+        // first; then its reply, and any it was itself going to skip, are
+        // owed by whoever is next. A waiter fail_rest already removed owes
+        // nothing: the connection its command went out on is gone.
+        void desert(waiter* const w) const noexcept {
+            waiter* const behind = w->next;
+            const bool was_head = replies_.front() == w;
+            drain_.erase(w);
+            if (!replies_.erase(w)) return;
+            (behind != nullptr ? behind->skip : orphans_) += w->skip + 1;
+            if (!was_head) return;
+            // The head held the baton, parked on the descriptor or about
+            // to be; nobody reads until it is passed on.
+            if (behind != nullptr) drain_.resume(behind);
+            else if (closed_) drop();
+        }
+
+        // Every way the connection goes: replies owed on it go with it.
+        void drop() const noexcept {
+            conn_.reset();
+            orphans_ = 0;
         }
 
         // The connection is gone before anyone is resumed, so a waiter that
         // retries finds a client it can reopen on.
         [[nodiscard]] error fail_rest(error e) const {
-            conn_.reset();
+            drop();
             const std::string dropped = std::string{"connection dropped: "} + e.what();
             while (waiter* const w = replies_.pop()) {
                 w->failure = error{error_kind::connection, dropped};
@@ -346,7 +461,7 @@ namespace redis {
 
         void pass_baton() const noexcept {
             if (waiter* const next = replies_.front()) drain_.resume(next);
-            else if (closed_) conn_.reset();
+            else if (closed_) drop();
         }
 
         [[nodiscard]] static error closed_error() {
@@ -359,6 +474,9 @@ namespace redis {
         mutable coro::waiter_queue<waiter, &waiter::next> connects_;
         mutable coro::waiter_queue<waiter, &waiter::next> replies_;
         mutable coro::resume_drain<waiter, &waiter::ready_next> drain_;
+        // Replies owed to deserters with nobody queued behind them; the
+        // next command to arrive takes them on.
+        mutable std::size_t orphans_ = 0;
         mutable bool opening_ = false;
         mutable bool closed_ = false;
     };
