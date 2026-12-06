@@ -104,10 +104,12 @@ Public headers are `#pragma once`.
 `owl/include/owl/` is layered bottom-up:
 
 ```
-core/  ->  util/  ->  http/  ->  extract/  ->  routing/
+coro/  ->  core/  ->  util/  ->  http/  ->  extract/  ->  routing/
 ```
 
-with `coro/loop_scheduler.h` and `server.h` on top. **Nothing lower includes
+with `server.h` on top. `coro/` is the bottom because the loop's scheduler
+and reactor need only h2o and the `coro` library, and `core/`'s `Context`
+holds one of each. **Nothing lower includes
 anything higher.** `owl.h` is the umbrella and includes every public header;
 `owl/tests/test_owl.cpp` guards that, so a new public header must be added
 there too.

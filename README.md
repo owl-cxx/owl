@@ -17,7 +17,7 @@ Coroutine handlers stay on the event loop.
 [![Telegram](https://img.shields.io/badge/Telegram-owl__cxx-26A5E4?logo=telegram&logoColor=white)](https://t.me/owl_cxx)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/RxdpFxb65j)
 
-[Libraries](#libraries) · [Quick start](#quick-start) · [Stability](#stability) · [Install](#install) · [Roadmap](ROADMAP.md) · [Contributing](#contributing)
+[Libraries](#libraries) · [Quick start](#quick-start) · [Performance](#performance) · [Stability](#stability) · [Install](#install) · [Roadmap](ROADMAP.md) · [Contributing](#contributing)
 
 </div>
 
@@ -92,6 +92,23 @@ owl::Server<AppState>::builder()
 State is bound on `Server<AppState>` via `build_with`. `Router<AppState>` and `Server<AppState>` share the state type, `nest` only takes the same `S`, and a handler naming `State<T>` for another `T` is a compile error, not a runtime 500.
 
 A small REST API -- register, login, posts on postgres, sessions on redis -- lives in [`examples/rest`](examples/rest/README.md), a standalone CMake project that consumes owl the way an application does, with a Dockerfile, a compose file, and a monkey test. WebSocket echo, rooms, and a shared chat page live in [`examples/ws`](examples/ws/README.md).
+
+## Performance
+
+The REST example in Docker on a laptop -- four workers, `wrk` with 64
+connections on the same VM, postgres and redis beside it -- answers about
+670,000 requests a second when a request ends in the router, 80,000 for a
+postgres point read, and 34,000 for a write that checks a redis session
+first. The method, the table and how to repeat it are in
+[`examples/rest`](examples/rest/README.md#benchmark). It is one measurement on
+one machine: read it as an order of magnitude.
+
+A handler whose client goes away is cancelled by destroying its coroutine,
+on whatever it is waiting -- a timer, a query, a Redis reply, the children
+of a `when_all` -- and one that is on another thread at that moment is
+destroyed when it comes back rather than resumed.
+[When the client goes away](owl/README.md#when-the-client-goes-away) has the
+one rule that asks something of a handler.
 
 ## Stability
 
