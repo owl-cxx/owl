@@ -14,7 +14,7 @@ namespace rest {
     // Sessions and login counters, each with a TTL redis enforces for us.
     using Cache = redis::client;
 
-    struct AppState {
+    struct AppState final {
         // PBKDF2 takes tens of milliseconds by design. It runs here, never
         // on a worker's loop.
         coro::static_thread_pool hashing{2};

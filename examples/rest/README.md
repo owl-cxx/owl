@@ -104,6 +104,36 @@ stays visible.
 
 `--seed` makes a run reproducible.
 
+## Benchmark
+
+One measurement, to say what order of magnitude to expect, not a claim
+about other machines. The compose stack above, built `Release` with GCC 14
+and run with four workers; `wrk` in a container on the same compose network
+(4 threads, 64 keep-alive connections, 10 s, plain HTTP/1.1), so the load
+generator, the server, postgres and redis share one Docker Desktop VM
+(10 vCPU, 8 GiB) on an Apple M5 laptop. Median of three runs.
+
+| Request | What it exercises | Requests/s | p50 | p99 |
+|---|---|---:|---:|---:|
+| `GET /nope` | the router and a 404, nothing behind it | 674,000 | 60 µs | 0.21 ms |
+| `GET /posts/1` | one postgres point read | 80,600 | 0.76 ms | 1.6 ms |
+| `GET /posts` | a postgres join, 5 KB of JSON | 41,100 | 1.5 ms | 3.4 ms |
+| `POST /posts` | a redis session lookup, then a postgres insert | 34,400 | 1.8 ms | 3.1 ms |
+
+To repeat it, with `$TOKEN` from the login below:
+
+```sh
+docker run --rm --network rest_default ubuntu:24.04 sh -c \
+  'apt-get update -qq && apt-get install -y -qq wrk >/dev/null &&
+   wrk -t4 -c64 -d10s --latency http://rest:8080/posts/1'
+```
+
+`POST /posts` needs a three-line `wrk` script that sets the method, the
+`authorization` and `content-type` headers and the body. It also leaves a
+row per request -- about a million in thirty seconds -- and `GET /posts`
+returns every post there is, so delete them before pointing anything at the
+list again: `DELETE FROM posts WHERE id > 20`.
+
 ## Try it
 
 ```sh

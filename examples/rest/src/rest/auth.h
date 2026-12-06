@@ -39,7 +39,7 @@ namespace rest {
 
     // The token from the Authorization header. A missing or malformed
     // header kicks 401 before the handler runs.
-    struct Bearer {
+    struct Bearer final {
         std::string_view token;
     };
 
@@ -48,7 +48,7 @@ namespace rest {
 }
 
 template <>
-struct owl::FromContext<rest::Bearer> {
+struct owl::FromContext<rest::Bearer> final {
     template <typename S>
     std::expected<rest::Bearer, owl::KickToken> operator()(const owl::Context<S>&, const owl::Request& req) const {
         const auto auth = req.header("authorization");

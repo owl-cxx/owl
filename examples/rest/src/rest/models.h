@@ -11,13 +11,13 @@
 #include <sql/sql.h>
 
 namespace rest {
-    struct Credentials {
+    struct Credentials final {
         std::string username;
         std::string password;
     };
     NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Credentials, username, password)
 
-    struct NewPost {
+    struct NewPost final {
         std::string title;
         std::string body;
     };
