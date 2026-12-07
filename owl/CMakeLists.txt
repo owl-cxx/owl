@@ -139,11 +139,13 @@ target_compile_definitions(raw_h2o_bench PRIVATE H2O_USE_LIBUV=0)
 # nearest listed source, and this C bench, with neither the owl nor the coro
 # include paths, is nearest for some of owl/include. It still builds.
 set_target_properties(raw_h2o_bench PROPERTIES EXPORT_COMPILE_COMMANDS OFF)
+find_package(Threads REQUIRED)
 target_link_libraries(raw_h2o_bench PRIVATE
         PkgConfig::H2O
         OpenSSL::SSL
         OpenSSL::Crypto
         ZLIB::ZLIB
+        Threads::Threads
 )
 
 if (BUILD_TESTING)
