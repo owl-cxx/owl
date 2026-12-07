@@ -95,6 +95,23 @@ A small REST API -- register, login, posts on postgres, sessions on redis -- liv
 
 ## Performance
 
+owl is a layer over h2o, so the first question is what that layer costs. On
+the same two small responses, with four workers each, owl serves 93–94% of the
+requests a server written straight against the same libh2o does, and is level
+with [Drogon](https://github.com/drogonframework/drogon) on throughput, with
+lower tail latency:
+
+| `GET /plaintext`, 400 connections | Requests/s | p50 | p99 |
+|---|---:|---:|---:|
+| raw h2o | 819,000 | 0.32 ms | 1.07 ms |
+| **owl** | **772,000** | **0.35 ms** | **1.26 ms** |
+| Drogon 1.9.14 | 761,000 | 0.41 ms | 1.56 ms |
+
+Every number is the median of three rounds in a Docker VM on a laptop, with the
+server and `wrk` pinned to separate vCPUs. The full table, what it does and does
+not measure, and the script that reproduces it are in
+[`owl/bench`](owl/bench/README.md).
+
 The REST example in Docker on a laptop -- four workers, `wrk` with 64
 connections on the same VM, postgres and redis beside it -- answers about
 670,000 requests a second when a request ends in the router, 80,000 for a
