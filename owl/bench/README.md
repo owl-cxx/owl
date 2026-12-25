@@ -93,6 +93,21 @@ Two things about the VM, learned while setting this up:
   connection. Leaving one vCPU free and keeping the Mac awake made the
   stalls rare, not gone -- hence the timeouts above.
 
+### Instructions per request
+
+Throughput on a laptop VM moves with whatever else the machine is doing; an
+instruction count does not. Under `valgrind --tool=callgrind`, one worker,
+the same Release build, user-space instructions per request:
+
+| Request | raw h2o | owl |
+|---|---:|---:|
+| `GET /plaintext` | 5,527 | 8,187 |
+| `GET /json` | 5,418 | 8,154 |
+
+owl makes six heap allocations for a `GET /json`, among them the handler's
+coroutine frames and the response's header list. The throughput and latency tables above were taken when owl spent about
+12,500 instructions a request and have not been rerun since.
+
 ### Repeat it
 
 From the repository root, with Docker running:

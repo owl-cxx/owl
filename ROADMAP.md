@@ -40,8 +40,6 @@ Self-contained, with a clear definition of done. Each was noted as
 deliberately out of scope when the surrounding work shipped, so the shape of
 the gap is already understood.
 
-- **`HEAD` → `GET` fallback** ([#1](https://github.com/owl-cxx/owl/issues/1)). A `HEAD` request to a route with only a `GET`
-  handler is not served. Left out of the OPTIONS fallback work on purpose.
 - **Preflight to an unregistered path is a bare 404** ([#2](https://github.com/owl-cxx/owl/issues/2)). No layer chain runs on
   a 404, so a CORS preflight to a path that does not exist gets no CORS
   headers. Whether that is worth changing is part of the issue.

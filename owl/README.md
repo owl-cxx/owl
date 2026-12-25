@@ -69,7 +69,7 @@ owl::Response login(owl::RequestView) {
 }
 ```
 
-A header is one entry whatever case it is named in, so `.header("Content-Type", …)` replaces the type a factory set instead of sending a second field. A name that is not a token, or a value containing CR, LF or NUL, throws `std::invalid_argument` — left alone, that becomes a 500, which is the right answer to a `redirect` built from hostile input. A `stream` or `sse` body whose generator throws ends the response in error (the client sees it cut short) because the headers have already gone.
+A header is one entry whatever case it is named in, so `.header("Content-Type", …)` replaces the type a factory set instead of sending a second field. Headers go out in the order they were first set. A name that is not a token, or a value containing CR, LF or NUL, throws `std::invalid_argument` — left alone, that becomes a 500, which is the right answer to a `redirect` built from hostile input. A `stream` or `sse` body whose generator throws ends the response in error (the client sees it cut short) because the headers have already gone.
 
 `set_cookie` appends instead of replacing, because `Set-Cookie` is the one response header that legitimately repeats. `sse()` frames each chunk as `data: …\n\n` and sets `cache-control: no-cache`. It does not send `Connection` — that header is hop-by-hop and belongs to h2o.
 
@@ -172,7 +172,7 @@ auto router = owl::Router<AppState>::make()
 
 A nested router's layers belong to the prefix it is nested at, not to the router object. Every route under that prefix runs through them, whichever router registered it: a second router nested at the same prefix, or a route the parent registers there directly. `nest<"/">` therefore puts the nested router's layers on every route of the parent. A prefix that carries layers also owns the paths under it: a request there that matches none of its routes is a 404 or 405, and is not handed to a parameter route outside the prefix (`/{id}/stats` does not answer `/admin/stats` when `/admin` is guarded), which would serve it without those layers.
 
-Layers run only when a route matched. A path nobody registered is answered 404, and a registered path asked for a method it lacks 405 with `Allow`, both before any chain runs. Two methods are answered without being registered. HEAD goes to the route's GET handler, through its layers, and h2o sends the headers without the body (RFC 9110 §9.3.2); `.head(h)` overrides it. OPTIONS is answered by the route itself with `204` and `Allow` (RFC 9110 §9.3.7), through its layers, unless it registered `.options(h)` of its own. That is what lets a CORS preflight reach a layer at all.
+Layers run only when a route matched. A path nobody registered is answered 404, and a registered path asked for a method it lacks 405 with `Allow`, both before any chain runs. Two methods are answered without being registered. HEAD goes to the route's GET handler, through its layers, and h2o sends the headers without the body (RFC 9110 §9.3.2); `.head(h)` overrides it. OPTIONS is answered by the route itself with `204` and `Allow` (RFC 9110 §9.3.7), through its layers, unless it registered `.options(h)` of its own. That is what lets a CORS preflight reach a layer at all. Its `Allow` is the one a 405 on that path would carry: every method the path answers, those of a parameter route beside it included. A method chain starts with any of `owl::get`, `post`, `put`, `del`, `patch`, `head` or `options`.
 
 ### CORS
 
