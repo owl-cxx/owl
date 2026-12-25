@@ -134,7 +134,11 @@ namespace owl {
             return param_count_;
         }
 
-        [[nodiscard]] std::stop_source stop_source() const noexcept {
+        // Made on first use: a stop state is a heap allocation, and most
+        // requests are never asked for one. Until then there is nothing
+        // for the destructor to stop.
+        [[nodiscard]] std::stop_source stop_source() const {
+            if (!stop_source_.stop_possible()) stop_source_ = std::stop_source{};
             return stop_source_;
         }
 
@@ -159,7 +163,7 @@ namespace owl {
         h2o_req_t* const req_;
         const Method method_;
         const view_map queries_;
-        std::stop_source stop_source_{};
+        mutable std::stop_source stop_source_{std::nostopstate};
         std::array<PathParam, max_path_params> params_{};
         std::size_t param_count_{0};
         std::string_view route_pattern_{};

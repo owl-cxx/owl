@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <cctype>
 #include <cstddef>
 #include <ranges>
 #include <string_view>
@@ -12,44 +11,23 @@
 #include "view_map.h"
 
 namespace owl::util {
+    // ASCII only, and inline: std::tolower is a call into libc that reads
+    // the locale, for every byte of every name compared.
+    [[nodiscard]] constexpr char lower_ascii(const char c) noexcept {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
+    }
+
     // ASCII case-insensitive character equality
-    [[nodiscard]] inline bool
+    [[nodiscard]] constexpr bool
     eq_char_ci(const char x, const char y) noexcept {
-        const auto ux = static_cast<unsigned char>(x);
-        const auto uy = static_cast<unsigned char>(y);
-        return ux == uy || std::tolower(ux) == std::tolower(uy);
+        return x == y || lower_ascii(x) == lower_ascii(y);
     }
 
     // ASCII case-insensitive string equality
-    [[nodiscard]] inline bool
-    eq_ci(std::string_view a, std::string_view b) noexcept {
+    [[nodiscard]] constexpr bool
+    eq_ci(const std::string_view a, const std::string_view b) noexcept {
         return std::ranges::equal(a, b, eq_char_ci);
     }
-
-    // The pair that makes a hashed container key on a field name the way
-    // the wire does. FNV-1a over the lowered bytes: names are short, and
-    // equal-ignoring-case must hash equal. Transparent, so a string_view
-    // looks up without building a string.
-    struct hash_ci final {
-        using is_transparent = void;
-
-        [[nodiscard]] std::size_t operator()(const std::string_view text) const noexcept {
-            std::size_t h = 14695981039346656037ull;
-            for (const char c : text) {
-                h ^= static_cast<std::size_t>(std::tolower(static_cast<unsigned char>(c)));
-                h *= 1099511628211ull;
-            }
-            return h;
-        }
-    };
-
-    struct equal_ci final {
-        using is_transparent = void;
-
-        [[nodiscard]] bool operator()(const std::string_view a, const std::string_view b) const noexcept {
-            return eq_ci(a, b);
-        }
-    };
 
     // A field value that would end its own line carries whatever follows
     // as a header of the attacker's choosing -- a redirect to a location

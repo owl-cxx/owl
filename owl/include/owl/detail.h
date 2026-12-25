@@ -186,7 +186,8 @@ namespace owl::detail {
                 co_return;
             }
             exchange.matched(*request, response.status());
-            co_await std::move(response).send(request->raw());
+            if (response.is_stream()) co_await std::move(response).send(request->raw());
+            else response.send_whole(request->raw());
         } catch (...) {
             exchange.matched(*request, 500);
             send_error_floor(request->raw(), 500);
