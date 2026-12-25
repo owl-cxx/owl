@@ -92,6 +92,33 @@ TEST(Psql, RoundTripsEveryBindableType) {
     }());
 }
 
+TEST(Psql, TextParamsMarkAnEmbeddedNul) {
+    using namespace std::string_view_literals;
+    const std::string owned{"a\0b", 3};
+    EXPECT_TRUE((sql::detail::text_params<1>{owned}.cut));
+    EXPECT_TRUE((sql::detail::text_params<1>{"a\0b"sv}.cut));
+    EXPECT_TRUE((sql::detail::text_params<2>{1, std::optional{owned}}.cut));
+    EXPECT_FALSE((sql::detail::text_params<4>{std::string{"ab"}, "ab"sv, "ab", std::nullopt}.cut));
+    EXPECT_FALSE((sql::detail::text_params<1>{sql::blob{std::byte{0}, std::byte{0}}}.cut));
+}
+
+// libpq would read the value up to the NUL and store the front of it.
+TEST(Psql, ATextArgumentWithANulIsRefusedAndTheConnectionKept) {
+    OWL_REQUIRE_PSQL();
+    fixture fx{live()};
+    coro::sync_wait([&]() -> coro::task<> {
+        const std::string title{"\0abc", 4};
+        const auto r = co_await sql::try_query<"SELECT length($1::text)">(fx.pg, title);
+        EXPECT_FALSE(r);
+        if (!r) EXPECT_EQ(r.error().kind(), sql::error_kind::conversion);
+        EXPECT_EQ(fx.pg.size(), 1u);
+        EXPECT_EQ(fx.pg.idle(), 1u);
+        const auto ok = co_await sql::query<"SELECT length($1::text)">(fx.pg, std::string{"abc"});
+        EXPECT_EQ(ok[0][0].as<int>(), 3);
+        EXPECT_EQ(fx.pg.size(), 1u);
+    }());
+}
+
 TEST(Psql, ExecuteReportsAffectedRowsAndNamedColumnsResolve) {
     OWL_REQUIRE_PSQL();
     fixture fx{live()};

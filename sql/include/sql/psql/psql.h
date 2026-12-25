@@ -55,10 +55,17 @@ namespace sql {
         // pointers, null for SQL NULL. A std::string or C string is passed
         // as-is; everything else is rendered into scratch storage, which is
         // what a string_view needs anyway, since it need not be terminated.
+        //
+        // A pointer carries no length, so libpq reads a value up to its
+        // first NUL and would send the rest of it nowhere: "\0abc" passes a
+        // caller's "not empty" check and is stored empty. Postgres has no
+        // NUL in text to store it as, so such an argument is refused --
+        // `cut` -- rather than shortened.
         template <std::size_t N>
         struct text_params final {
             std::array<std::optional<std::string>, N> storage{};
             std::array<const char*, N> values{};
+            bool cut = false;
 
             // Not explicit: with zero arguments `params{}` must still reach
             // this constructor (a pack-only constructor is a default one).
@@ -74,11 +81,13 @@ namespace sql {
                 using U = std::remove_cvref_t<T>;
                 if constexpr (std::same_as<U, std::string>) {
                     values[i] = v.c_str();
+                    cut = cut || v.contains('\0');
                 } else if constexpr (text_like<U> && !std::same_as<U, std::string_view>) {
                     values[i] = v;
                 } else {
                     storage[i] = to_text(v);
                     values[i] = storage[i] ? storage[i]->c_str() : nullptr;
+                    cut = cut || (storage[i] && storage[i]->contains('\0'));
                 }
             }
         };
@@ -273,6 +282,8 @@ namespace sql {
                 if (conn_ == nullptr || !ok_) co_return std::unexpected(error{error_kind::connection, "connection is broken"});
 
                 const detail::text_params<sizeof...(Args)> params{args...};
+                // Nothing was sent, so the connection is as good as before.
+                if (params.cut) co_return std::unexpected(error{error_kind::conversion, "a text argument contains a NUL byte, which postgres cannot store"});
                 if (PQsendQueryParams(
                     conn_, detail::stmt_key<Q>::c_str,
                     static_cast<int>(sizeof...(Args)), nullptr,

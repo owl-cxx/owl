@@ -48,7 +48,10 @@ auto tn = co_await sql::try_execute<"...">(pg, name);                           
 literal. Arguments may be `bool`, integers, floats, `std::string`,
 `std::string_view`, C strings and literals, `sql::blob` (`std::vector<std::byte>`),
 `sql::blob_view`, `std::nullopt`, and `std::optional` of any of those (empty is NULL).
-Anything else fails to compile. An argument has to stay alive until the call is
+Anything else fails to compile. Postgres has no NUL byte in text, and libpq
+would read such an argument only up to it, so psql refuses a text argument that
+contains one with a `conversion` error before anything is sent; sqlite binds by
+length and stores it whole. An argument has to stay alive until the call is
 awaited to its end, as any `const&` parameter of a coroutine does. sqlite is the
 exception once the statement has started: it runs on the connection's thread, so
 every argument is copied before the hop -- what a view points at as well as a
@@ -97,7 +100,7 @@ sqlite extended result code). Drivers build it from the C API's status; the
 | `query` | the server rejected the statement | kept |
 | `timeout` | `query_timeout` / `connect_timeout` passed | finished and discarded |
 | `closed` | checkout on a closed pool | — |
-| `conversion` | a cell could not be produced as asked (thrown) | kept |
+| `conversion` | a cell could not be produced as asked (thrown), or psql was given text containing a NUL | kept |
 
 ## Transactions
 
