@@ -114,6 +114,8 @@ TEST(Transaction, BeginFailureIsReportedAndTheBodyNeverRuns) {
         EXPECT_STREQ(r.error().what(), "no begin");
         EXPECT_FALSE(ran);
         EXPECT_EQ(fx.s.log, (std::vector<std::string>{"BEGIN"}));
+        EXPECT_EQ(fx.pool.idle(), 1u);
+        EXPECT_EQ(fx.s.destroyed, 0);
     }());
 }
 
@@ -160,6 +162,27 @@ TEST(Transaction, DestroyedMidBodyAbandonsTheConnection) {
     t.start();
     ASSERT_FALSE(t.done());
     EXPECT_EQ(fx.s.log, (std::vector<std::string>{"BEGIN", "SELECT 1"}));
+
+    fx.s.parked.clear();
+    t = {};
+    EXPECT_EQ(fx.s.destroyed, 1);
+    EXPECT_EQ(fx.pool.size(), 0u);
+    EXPECT_EQ(fx.pool.idle(), 0u);
+}
+
+// The frame destroyed while BEGIN is in flight: a driver that runs the
+// statement off the loop (sqlite) still completes it, so the connection
+// may be inside a transaction nobody will end.
+TEST(Transaction, DestroyedMidBeginAbandonsTheConnection) {
+    fixture fx;
+    fx.s.suspend = true;
+    const auto run = [&]() -> coro::task<> {
+        (void)co_await sql::transaction(fx.pool, [](auto) -> coro::task<outcome> { co_return 1; });
+    };
+    auto t = run();
+    t.start();
+    ASSERT_FALSE(t.done());
+    EXPECT_EQ(fx.s.log, (std::vector<std::string>{"BEGIN"}));
 
     fx.s.parked.clear();
     t = {};

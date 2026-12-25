@@ -120,13 +120,16 @@ namespace sql {
         if (!lease) co_return std::unexpected(std::move(lease.error()));
         auto& conn = **lease;
 
+        // After the lease, so it runs first: the lease then gives back a
+        // connection already marked, and the pool drops it. Before BEGIN,
+        // because a frame destroyed while BEGIN is in flight may still have
+        // begun: sqlite runs the statement on its own thread regardless.
+        detail::open_transaction<D> open{conn};
         if (auto begun = co_await conn.template execute<detail::begin_sql>(); !begun) {
+            open.ended = true;
             co_return std::unexpected(std::move(begun.error()));
         }
 
-        // After the lease, so it runs first: the lease then gives back a
-        // connection already marked, and the pool drops it.
-        detail::open_transaction<D> open{conn};
         transaction_source<D> tx{conn};
         std::optional<outcome_t> outcome;
         std::exception_ptr thrown;
