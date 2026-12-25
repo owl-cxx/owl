@@ -116,6 +116,17 @@ namespace owl {
             route_pattern_ = pattern;
         }
 
+        // Every method the matched path answers, when the router worked it
+        // out for this request -- it does for the OPTIONS a route answers
+        // on its own -- and empty otherwise.
+        [[nodiscard]] MethodSet allowed() const noexcept {
+            return allowed_;
+        }
+
+        void set_allowed(const MethodSet allowed) noexcept {
+            allowed_ = allowed;
+        }
+
         void add_param(const std::string_view name, const std::string_view value) noexcept {
             if (param_count_ < max_path_params) params_[param_count_++] = {.name = name, .value = value};
         }
@@ -167,6 +178,7 @@ namespace owl {
         std::array<PathParam, max_path_params> params_{};
         std::size_t param_count_{0};
         std::string_view route_pattern_{};
+        MethodSet allowed_{};
     };
 }
 

@@ -286,7 +286,7 @@ TEST(Cors, PlainOptionsIsNotAPreflight) {
     fixture.add_header("origin", "https://app.example.com");
     fixture.run(router, owl::Method::Options, "/ping");
     EXPECT_EQ(fixture.req.res.status, 204);
-    EXPECT_EQ(fixture.header("allow"), "GET, OPTIONS");
+    EXPECT_EQ(fixture.header("allow"), "GET, HEAD, OPTIONS");
     EXPECT_EQ(fixture.header("access-control-allow-origin"), "*");
     EXPECT_FALSE(fixture.has("access-control-allow-methods"));
 }
@@ -294,4 +294,37 @@ TEST(Cors, PlainOptionsIsNotAPreflight) {
 TEST(Cors, RejectsCredentialsWithAnyOrigin) {
     EXPECT_THROW((void)owl::cors({.credentials = true}), std::invalid_argument);
     EXPECT_THROW((void)owl::cors({.origins = {"https://a.example.com", "*"}, .credentials = true}), std::invalid_argument);
+}
+
+// With a list of origins the answer depends on Origin whether or not this
+// request was granted, or even carried one: a shared cache that stored
+// such a response without Vary would serve it to a listed origin with no
+// grant on it.
+TEST(Cors, AListOfOriginsVariesEveryResponse) {
+    auto router = owl::Router<AppState>::make()
+                      .layer(owl::cors({.origins = {"https://a.example.com"}}))
+                      .route<"/ping">(owl::get(counted));
+    Fixture none;
+    none.run(router, owl::Method::Get, "/ping");
+    EXPECT_FALSE(none.has("access-control-allow-origin"));
+    EXPECT_EQ(none.header("vary"), "Origin");
+
+    Fixture unlisted;
+    unlisted.add_header("origin", "https://evil.example.com");
+    unlisted.run(router, owl::Method::Get, "/ping");
+    EXPECT_FALSE(unlisted.has("access-control-allow-origin"));
+    EXPECT_EQ(unlisted.header("vary"), "Origin");
+
+    Fixture preflight;
+    preflight.add_header("origin", "https://evil.example.com");
+    preflight.add_header("access-control-request-method", "GET");
+    preflight.run(router, owl::Method::Options, "/ping");
+    EXPECT_FALSE(preflight.has("access-control-allow-origin"));
+    EXPECT_EQ(preflight.header("vary"), "Origin");
+}
+
+TEST(Cors, RejectsAListThatCouldNotBeSentAsAHeader) {
+    EXPECT_THROW((void)owl::cors({.headers = {"x-ok", "x-bad\r\nset-cookie: a=b"}}), std::invalid_argument);
+    EXPECT_THROW((void)owl::cors({.expose = {std::string{"x-\0", 3}}}), std::invalid_argument);
+    EXPECT_NO_THROW((void)owl::cors({.headers = {"content-type", "authorization"}, .expose = {"x-trace"}}));
 }

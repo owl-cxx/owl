@@ -128,6 +128,16 @@ namespace owl {
         return MethodRouter<>{}.patch(handler);
     }
 
+    template <typename R, typename... Args>
+    [[nodiscard]] constexpr auto head(R (*handler)(Args...)) {
+        return MethodRouter<>{}.head(handler);
+    }
+
+    template <typename R, typename... Args>
+    [[nodiscard]] constexpr auto options(R (*handler)(Args...)) {
+        return MethodRouter<>{}.options(handler);
+    }
+
     // Adapts whatever shape the layer was written in to the stored Middleware
     // signature. A layer that wants state takes const Context<S>&, which the
     // chain already carries; there is no second injection path. The adapter
@@ -276,7 +286,16 @@ namespace owl {
                 .req = req,
                 .chains = chains,
             };
-            return walk.descend(root_, 0);
+            const Handler<S>* const handler = walk.descend(root_, 0);
+            // The node's own OPTIONS answer lists what the whole path
+            // serves, a parameter sibling's methods included, and only a
+            // second walk knows that. It is paid on this one path.
+            if (walk.fallback) {
+                MethodSet allowed;
+                (void)detail::collect_methods(root_, segments.data(), count, 0, allowed);
+                req.set_allowed(allowed);
+            }
+            return handler;
         }
 
         [[nodiscard]] MethodSet
@@ -286,7 +305,7 @@ namespace owl {
 
             MethodSet allowed;
             if (count == detail::no_match) return allowed;
-            detail::collect_methods(root_, segments.data(), count, 0, allowed);
+            (void)detail::collect_methods(root_, segments.data(), count, 0, allowed);
             return allowed;
         }
 
@@ -475,14 +494,13 @@ namespace owl {
             refresh_options_fallback(node);
         }
 
-        // The Allow line is fixed here, once per registration, rather than
-        // walked out of the node per request.
+        // Allow is what match() worked out for the path. The node's own
+        // list, fixed here once per registration, is for a caller that
+        // runs the handler without having matched.
         static void refresh_options_fallback(detail::RouteNode<S>& node) {
-            MethodSet allowed;
-            for (const auto& method : node.handlers | std::views::keys) allowed.add(method);
-            allowed.add(Method::Options);
-            node.options_fallback = [allow = allowed.to_allow_header()](const Request&, const Context<S>&) -> coro::task<Response> {
-                return detail::ready(Response::no_content().header("allow", allow));
+            node.options_fallback = [own = node.answered().to_allow_header()](const Request& req, const Context<S>&) -> coro::task<Response> {
+                const MethodSet allowed = req.allowed();
+                return detail::ready(Response::no_content().header("allow", allowed.empty() ? own : allowed.to_allow_header()));
             };
         }
 

@@ -56,15 +56,33 @@ namespace owl::detail {
         MiddlewareChain<S> middleware;
 
         // The Upgrade slot when the request asked for it and the node has
-        // one; the method's handler otherwise; for OPTIONS, the fallback
+        // one; the method's handler otherwise; for HEAD, GET's when none
+        // was registered -- HEAD is GET without the body (RFC 9110 9.3.2),
+        // and h2o is what leaves the body out; for OPTIONS, the fallback
         // when nothing was registered.
         [[nodiscard]] const Handler<S>* handler_for(const Method method, const bool upgrade = false) const noexcept {
             if (upgrade && websocket) return &websocket;
+            if (const Handler<S>* const exact = registered_for(method)) return exact;
+            if (method == Method::Head) return registered_for(Method::Get);
+            if (method == Method::Options && options_fallback) return &options_fallback;
+            return nullptr;
+        }
+
+        [[nodiscard]] const Handler<S>* registered_for(const Method method) const noexcept {
             for (const auto& [key, handler] : handlers) {
                 if (key == method) return &handler;
             }
-            if (method == Method::Options && options_fallback) return &options_fallback;
             return nullptr;
+        }
+
+        // Every method this node answers: what was registered, HEAD
+        // wherever GET is, and OPTIONS wherever anything is.
+        [[nodiscard]] MethodSet answered() const noexcept {
+            MethodSet out;
+            for (const auto& method : handlers | std::views::keys) out.add(method);
+            if (out.has(Method::Get)) out.add(Method::Head);
+            if (!out.empty()) out.add(Method::Options);
+            return out;
         }
 
         // What was registered, fallback excluded: the duplicate check
@@ -134,6 +152,12 @@ namespace owl::detail {
     // the Request's parameters and the chains passed on the way. Both are
     // written in place and cut back on backtrack, so a branch that fails
     // leaves nothing behind for the next one tried.
+    //
+    // One branch is never backed out of: a literal child that carries
+    // layers. Its layers are what guards that prefix, and a parameter
+    // route outside it would answer the same path without them, so once
+    // such a child has been tried and nothing under it matched, the walk
+    // is over -- `fenced` -- and the request is a miss.
     template <typename S>
     struct Walk final {
         const std::string_view* segments;
@@ -142,17 +166,25 @@ namespace owl::detail {
         bool websocket;
         Request& req;
         MatchedChains<S>& chains;
+        bool fenced = false;
+        // The handler found is the node's own OPTIONS answer, whose Allow
+        // the router fills in for the whole path.
+        bool fallback = false;
 
         [[nodiscard]] const Handler<S>* descend(const RouteNode<S>& node, const std::size_t index) {
             if (index == count) {
                 const Handler<S>* const handler = node.handler_for(method, websocket);
-                if (handler != nullptr) req.set_route_pattern(node.pattern);
+                if (handler != nullptr) {
+                    req.set_route_pattern(node.pattern);
+                    fallback = handler == &node.options_fallback;
+                }
                 return handler;
             }
             if (const RouteNode<S>* child = node.find_literal(segments[index])) {
                 if (const Handler<S>* handler = enter(*child, index)) return handler;
+                if (!child->middleware.empty()) fenced = true;
             }
-            if (node.param) return enter(*node.param, index);
+            if (node.param && !fenced) return enter(*node.param, index);
             return nullptr;
         }
 
@@ -172,24 +204,21 @@ namespace owl::detail {
     };
 
     // Collects every method reachable at this path. Unlike a Walk it does
-    // not stop at the first hit and does not backtrack away from a
-    // subtree: a request can route through either the literal child or the
-    // parameter child, so Allow is the union of both.
+    // not stop at the first hit: a request can route through either the
+    // literal child or the parameter child, so Allow is the union of both
+    // -- except past a literal child that carries layers, which a Walk
+    // does not back out of either. Answers whether it met one.
     template <typename S>
-    void collect_methods(const RouteNode<S>& node, const std::string_view* segments,
+    bool collect_methods(const RouteNode<S>& node, const std::string_view* segments,
                          const std::size_t count, const std::size_t index,
                          MethodSet& out) noexcept {
         if (index == count) {
-            for (const auto& method : node.handlers | std::views::keys) out.add(method);
-            // Served by the fallback whenever anything else is.
-            if (!node.handlers.empty()) out.add(Method::Options);
-            return;
+            out.merge(node.answered());
+            return false;
         }
         if (const RouteNode<S>* child = node.find_literal(segments[index])) {
-            collect_methods(*child, segments, count, index + 1, out);
+            if (collect_methods(*child, segments, count, index + 1, out) || !child->middleware.empty()) return true;
         }
-        if (node.param) {
-            collect_methods(*node.param, segments, count, index + 1, out);
-        }
+        return node.param && collect_methods(*node.param, segments, count, index + 1, out);
     }
 }

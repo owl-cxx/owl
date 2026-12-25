@@ -170,7 +170,9 @@ auto router = owl::Router<AppState>::make()
 
 `Server::Builder::layer` is the outermost chain (MatchedChains slot 0). Nested `Router::layer` runs only under that prefix.
 
-Layers run only when a route matched. A path nobody registered is answered 404, and a registered path asked for a method it lacks 405 with `Allow`, both before any chain runs. OPTIONS is the exception: a route that registered any method answers OPTIONS itself with `204` and `Allow` (RFC 9110 §9.3.7), through its layers, unless it registered `.options(h)` of its own. That is what lets a CORS preflight reach a layer at all.
+A nested router's layers belong to the prefix it is nested at, not to the router object. Every route under that prefix runs through them, whichever router registered it: a second router nested at the same prefix, or a route the parent registers there directly. `nest<"/">` therefore puts the nested router's layers on every route of the parent. A prefix that carries layers also owns the paths under it: a request there that matches none of its routes is a 404 or 405, and is not handed to a parameter route outside the prefix (`/{id}/stats` does not answer `/admin/stats` when `/admin` is guarded), which would serve it without those layers.
+
+Layers run only when a route matched. A path nobody registered is answered 404, and a registered path asked for a method it lacks 405 with `Allow`, both before any chain runs. Two methods are answered without being registered. HEAD goes to the route's GET handler, through its layers, and h2o sends the headers without the body (RFC 9110 §9.3.2); `.head(h)` overrides it. OPTIONS is answered by the route itself with `204` and `Allow` (RFC 9110 §9.3.7), through its layers, unless it registered `.options(h)` of its own. That is what lets a CORS preflight reach a layer at all.
 
 ### CORS
 
@@ -193,7 +195,7 @@ auto router = owl::Router<AppState>::make()
 | `credentials` | `false`  | `Access-Control-Allow-Credentials: true`; refused with `"*"` (`std::invalid_argument`)        |
 | `max_age`     | unset    | `Access-Control-Max-Age`, in seconds                                                          |
 
-A preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`) gets `204` from the layer and never reaches `next`. Any other request with an `Origin` runs through and, when the origin is granted, has `Access-Control-Allow-Origin` stamped on the way out: `*` when any origin is allowed, else the origin echoed with `Origin` merged into `Vary`. A request without an `Origin`, or from an origin not listed, is served untouched: the browser enforces CORS, not the server. A preflight to a path that does not exist gets a bare 404, since no chain runs for it.
+A preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`) gets `204` from the layer and never reaches `next`. Any other request with an `Origin` runs through and, when the origin is granted, has `Access-Control-Allow-Origin` stamped on the way out: `*` when any origin is allowed, else the origin echoed with `Origin` merged into `Vary`. A request without an `Origin`, or from an origin not listed, is served with no grant: the browser enforces CORS, not the server. With a list of origins it still gets `Origin` merged into `Vary`, as an ungranted preflight does, so a shared cache cannot hand a response stored for one origin to another. A `methods`, `headers` or `expose` entry containing CR, LF or NUL throws `std::invalid_argument` when the layer is built. A preflight to a path that does not exist gets a bare 404, since no chain runs for it.
 
 ### Basic auth
 

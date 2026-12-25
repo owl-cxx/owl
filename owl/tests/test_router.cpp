@@ -224,7 +224,7 @@ TEST(Router, OptionsFallbackAnswersNoContentWithAllow) {
     Answered answered;
     answered.run(router, owl::Method::Options, "/ping");
     EXPECT_EQ(answered.req.res.status, 204);
-    EXPECT_EQ(answered.header("allow"), "GET, POST, OPTIONS");
+    EXPECT_EQ(answered.header("allow"), "GET, HEAD, POST, OPTIONS");
     EXPECT_TRUE(answered.capture.body.empty());
 }
 
@@ -311,4 +311,111 @@ TEST(Router, MalformedTypedCookieIs400) {
     h2o_add_header_by_str(&a.req.pool, &a.req.headers, "cookie", 6, 1, nullptr, "n=x", 3);
     a.run(router, owl::Method::Get, "/n");
     EXPECT_EQ(a.req.res.status, 400);
+}
+
+// HEAD is GET without the body (RFC 9110 9.3.2), so a route that answers
+// GET answers it; one registered on its own still wins.
+TEST(Router, HeadIsServedByTheGetHandler) {
+    auto router = owl::Router<AppState>::make()
+                      .route<"/ping">(owl::get(ping))
+                      .route<"/post">(owl::post(ping));
+    Answered head;
+    head.run(router, owl::Method::Head, "/ping");
+    EXPECT_EQ(head.req.res.status, 200);
+    EXPECT_EQ(router.allowed_methods("/ping").to_allow_header(), "GET, HEAD, OPTIONS");
+
+    h2o_req_t req{};
+    h2o_mem_init_pool(&req.pool);
+    req.query_at = SIZE_MAX;
+    auto* request = owl::Request::make(&req);
+    EXPECT_EQ(router.match(owl::Method::Head, "/post", *request), nullptr);
+    EXPECT_EQ(router.allowed_methods("/post").to_allow_header(), "POST, OPTIONS");
+    h2o_mem_clear_pool(&req.pool);
+}
+
+TEST(Router, RegisteredHeadWinsOverGet) {
+    auto router = owl::Router<AppState>::make()
+                      .route<"/ping">(owl::get(ping).head(custom_options));
+    Answered head;
+    head.run(router, owl::Method::Head, "/ping");
+    EXPECT_EQ(head.capture.body, "custom");
+}
+
+TEST(Router, HeadAndOptionsStartAChain) {
+    auto router = owl::Router<AppState>::make()
+                      .route<"/h">(owl::head(ping))
+                      .route<"/o">(owl::options(custom_options));
+    EXPECT_EQ(router.allowed_methods("/h").to_allow_header(), "HEAD, OPTIONS");
+    Answered options;
+    options.run(router, owl::Method::Options, "/o");
+    EXPECT_EQ(options.capture.body, "custom");
+}
+
+// The fallback's Allow is every method the path answers, the ones a
+// parameter sibling serves included -- what a 405 there would list.
+TEST(Router, OptionsFallbackAllowIncludesAParameterSibling) {
+    auto router = owl::Router<AppState>::make()
+                      .route<"/users/new">(owl::get(ping))
+                      .route<"/users/{id}">(owl::post(echo_id).del(echo_id));
+    Answered options;
+    options.run(router, owl::Method::Options, "/users/new");
+    EXPECT_EQ(options.req.res.status, 204);
+    EXPECT_EQ(options.header("allow"), "GET, HEAD, POST, DELETE, OPTIONS");
+    EXPECT_EQ(options.header("allow"), router.allowed_methods("/users/new").to_allow_header());
+}
+
+// A literal segment that carries layers owns the paths under it: a
+// request that matches nothing there is not handed to a parameter route
+// outside, which would serve it without the layers its prefix carries.
+TEST(Router, AGuardedPrefixIsNotServedByAParameterRouteOutsideIt) {
+    auto admin = owl::Router<AppState>::make()
+                     .layer(pass_through)
+                     .route<"/stats">(owl::get(ping));
+    auto router = owl::Router<AppState>::make()
+                      .nest<"/admin">(std::move(admin))
+                      .route<"/{id}/stats">(owl::post(echo_id))
+                      .route<"/{id}/other">(owl::get(echo_id));
+    h2o_req_t req{};
+    h2o_mem_init_pool(&req.pool);
+    req.query_at = SIZE_MAX;
+    auto* request = owl::Request::make(&req);
+    EXPECT_EQ(router.match(owl::Method::Post, "/admin/stats", *request), nullptr);
+    EXPECT_EQ(router.allowed_methods("/admin/stats").to_allow_header(), "GET, HEAD, OPTIONS");
+    EXPECT_EQ(router.match(owl::Method::Get, "/admin/other", *request), nullptr);
+    EXPECT_TRUE(router.allowed_methods("/admin/other").empty());
+
+    ASSERT_NE(router.match(owl::Method::Post, "/users/stats", *request), nullptr);
+    EXPECT_EQ(request->param("id"), "users");
+    h2o_mem_clear_pool(&req.pool);
+}
+
+// The same, when the guarded segment sits below an unguarded literal.
+TEST(Router, AGuardedPrefixHoldsBelowAnUnguardedLiteral) {
+    auto admin = owl::Router<AppState>::make()
+                     .layer(pass_through)
+                     .route<"/stats">(owl::get(ping));
+    auto router = owl::Router<AppState>::make()
+                      .nest<"/v1/admin">(std::move(admin))
+                      .route<"/{id}/admin/stats">(owl::post(echo_id));
+    h2o_req_t req{};
+    h2o_mem_init_pool(&req.pool);
+    req.query_at = SIZE_MAX;
+    auto* request = owl::Request::make(&req);
+    EXPECT_EQ(router.match(owl::Method::Post, "/v1/admin/stats", *request), nullptr);
+    ASSERT_NE(router.match(owl::Method::Post, "/v2/admin/stats", *request), nullptr);
+    h2o_mem_clear_pool(&req.pool);
+}
+
+// Without layers a literal is only the first thing tried.
+TEST(Router, AnUnguardedLiteralStillFallsBackToTheParameter) {
+    auto router = owl::Router<AppState>::make()
+                      .route<"/users/new">(owl::get(ping))
+                      .route<"/users/{id}">(owl::post(echo_id));
+    h2o_req_t req{};
+    h2o_mem_init_pool(&req.pool);
+    req.query_at = SIZE_MAX;
+    auto* request = owl::Request::make(&req);
+    ASSERT_NE(router.match(owl::Method::Post, "/users/new", *request), nullptr);
+    EXPECT_EQ(request->param("id"), "new");
+    h2o_mem_clear_pool(&req.pool);
 }

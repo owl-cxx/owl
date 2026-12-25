@@ -91,12 +91,23 @@ namespace owl {
                 if (credentials_ && any_origin_) {
                     throw std::invalid_argument("owl::cors: credentials cannot be granted to any origin (\"*\"); list the origins");
                 }
+                // Each goes out as a header value. Left to the Response it
+                // would be refused on every cross-origin request, as a 500.
+                for (const std::string* const list : {&methods_, &headers_, &expose_}) {
+                    if (!util::is_field_value(*list)) {
+                        throw std::invalid_argument("owl::cors: methods, headers and expose must be free of CR, LF and NUL");
+                    }
+                }
             }
 
             template <typename S>
             coro::task<Response> operator()(const Request& req, Next<S> next) const {
                 const auto origin = req.header("origin");
-                if (!origin) co_return co_await next(req);
+                if (!origin) {
+                    Response res = co_await next(req);
+                    vary(res);
+                    co_return std::move(res);
+                }
 
                 const bool granted = allows(*origin);
                 if (req.method() == Method::Options) {
@@ -107,6 +118,7 @@ namespace owl {
 
                 Response res = co_await next(req);
                 if (granted) grant(res, *origin);
+                else vary(res);
                 co_return std::move(res);
             }
 
@@ -115,13 +127,22 @@ namespace owl {
                 return any_origin_ || std::ranges::contains(origins_, origin);
             }
 
+            // With a list of origins the response depends on Origin even
+            // when this request got no grant, or carried no Origin at all:
+            // a shared cache that stored it without Vary would hand it to
+            // a listed origin with no grant on it. "*" answers everyone
+            // alike and needs none.
+            void vary(Response& res) const {
+                if (!any_origin_) add_vary(res, "Origin");
+            }
+
             // The part every granted response carries.
             void grant(Response& res, const std::string_view origin) const {
                 if (any_origin_) {
                     res.header("access-control-allow-origin", "*");
                 } else {
                     res.header("access-control-allow-origin", origin);
-                    add_vary(res,"Origin");
+                    vary(res);
                 }
                 if (credentials_) res.header("access-control-allow-credentials", "true");
                 if (!expose_.empty()) res.header("access-control-expose-headers", expose_);
@@ -134,7 +155,10 @@ namespace owl {
                 const std::optional<std::string_view> requested_headers
             ) const {
                 Response res = Response::no_content();
-                if (!granted) return res;
+                if (!granted) {
+                    vary(res);
+                    return res;
+                }
 
                 grant(res, origin);
                 // Mirrored answers depend on the request, so a cache must key
