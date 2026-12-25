@@ -55,7 +55,7 @@ A request can end before its handler does: an HTTP/2 client resets the stream, o
 
 The same holds inside `coro::when_all` and `coro::when_any`. Children parked on the loop are destroyed with the request; a child on another thread is waited for, and the handler goes when the last one is back. A child that leaves the loop has to return to it before it finishes — everything owl ships does, and `coro::resume_on(loop)` does it for your own pool work.
 
-One rule follows: the request's memory is gone at that moment, so **copy what your own code on another thread needs** before hopping. A `PathView` or `BodyView` read on a pool thread is a view into a request that may no longer exist. Passing one to a query is fine: the sqlite driver, the only one that leaves the loop, copies a view argument before it goes.
+One rule follows: the request's memory is gone at that moment, so **copy what your own code on another thread needs** before hopping. A `PathView` or `BodyView` read on a pool thread is a view into a request that may no longer exist. Passing one to a query is fine: the sqlite driver, the only one that leaves the loop, copies its arguments before it goes.
 
 ## Responses
 

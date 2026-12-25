@@ -219,6 +219,42 @@ TEST(Sqlite, ABorrowedArgumentIsCopiedBeforeTheHop) {
     }());
 }
 
+// An argument that owns its bytes can go just as early: a query that lost
+// a when_any runs on after the handler that held the string has returned.
+TEST(Sqlite, AnOwningArgumentIsCopiedBeforeTheHop) {
+    fixture fx{"owning"};
+    coro::sync_wait([&]() -> coro::task<> {
+        co_await fx.io.schedule();
+        const auto c = co_await sql::sqlite::connection::open({.path = fx.file.path.string()}, fx.io);
+        (void)co_await (*c)->execute<"CREATE TABLE t(s TEXT, b BLOB, o TEXT, i INTEGER)">();
+
+        auto text = std::make_unique<std::string>(64, 'x');
+        auto bytes = std::make_unique<sql::blob>(64, std::byte{7});
+        auto maybe = std::make_unique<std::optional<std::string>>(std::string(64, 'y'));
+        auto number = std::make_unique<std::int64_t>(42);
+        auto slow = (*c)->execute<
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000) SELECT count(*) FROM n">();
+        auto insert = (*c)->execute<"INSERT INTO t VALUES ($1, $2, $3, $4)">(*text, *bytes, *maybe, *number);
+        slow.start();
+        insert.start();
+        text.reset();
+        bytes.reset();
+        maybe.reset();
+        number.reset();
+        const std::string reuse_text(64, 'z');
+        const sql::blob reuse_bytes(64, std::byte{9});
+        while (!insert.done()) co_await fx.io.schedule();
+
+        const auto r = co_await (*c)->execute<"SELECT s, hex(b), o, i FROM t">();
+        EXPECT_EQ((*r)[0][0].as<std::string>(), std::string(64, 'x'));
+        std::string sevens;
+        for (int k = 0; k < 64; ++k) sevens += "07";
+        EXPECT_EQ((*r)[0][1].as<std::string>(), sevens);
+        EXPECT_EQ((*r)[0][2].as<std::string>(), std::string(64, 'y'));
+        EXPECT_EQ((*r)[0][3].as<std::int64_t>(), 42);
+    }());
+}
+
 TEST(Sqlite, TransactionsCommitAndRollBack) {
     fixture fx{"tx"};
     coro::sync_wait([&]() -> coro::task<> {

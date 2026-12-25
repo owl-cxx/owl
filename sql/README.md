@@ -49,10 +49,11 @@ literal. Arguments may be `bool`, integers, floats, `std::string`,
 `std::string_view`, C strings and literals, `sql::blob` (`std::vector<std::byte>`),
 `sql::blob_view`, `std::nullopt`, and `std::optional` of any of those (empty is NULL).
 Anything else fails to compile. An argument has to stay alive until the call is
-awaited to its end, as any `const&` parameter of a coroutine does. A view is the
-exception on sqlite, where the statement runs on the connection's thread: what a
-`std::string_view`, C string or `sql::blob_view` points at is copied before the hop,
-so it may be a view into a request that is disposed mid-query.
+awaited to its end, as any `const&` parameter of a coroutine does. sqlite is the
+exception once the statement has started: it runs on the connection's thread, so
+every argument is copied before the hop -- what a view points at as well as a
+`std::string` or `sql::blob` -- and may go while the statement is still running,
+as a request's path does when the request is disposed mid-query.
 
 Arguments are borrowed for the life of the task: await in the same expression
 that built it. `co_await sql::query<"...">(pg, x)` is right; naming the task and
